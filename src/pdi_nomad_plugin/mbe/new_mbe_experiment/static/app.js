@@ -5444,6 +5444,23 @@ async function saveExperimentToNomad() {
             'Saved and verified experiment. ' + result.length +
                 ' stack(s), ' + count + ' optional layer reference(s).'
         );
+
+        // Automatically prepare the next experiment only after verified success.
+        try {
+            await startNewExperiment();
+            setExperimentSaveStatus(
+                'success',
+                'Experiment saved and verified. Ready for the next experiment.'
+            );
+        } catch (refreshError) {
+            document.getElementById('startNewExperimentButton').style.display = '';
+            setExperimentSaveStatus(
+                'success',
+                'Experiment saved and verified. Catalog refresh failed: ' +
+                refreshError.message + '. Retry Start new experiment.'
+            );
+        }
+
     } catch (error) {
         setExperimentSaveStatus(
             'error',

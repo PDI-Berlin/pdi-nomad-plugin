@@ -321,3 +321,161 @@ test('Recent entries requests only fifty metadata rows and searches on server', 
     await context.loadRecent(false);
     assert.equal(requests.length,2);
 });
+
+test('Entry links use the installed NOMAD GUI version and retain legacy routes',()=>{
+    const {entryUrl}=require('../../src/pdi_nomad_plugin/mbe/pdi_lab/static/sample_lifecycle.js');
+    assert.equal(entryUrl('/nomad-oasis/api/v1','u','e',2),
+        '/nomad-oasis/gui/v2/projects/u/entries/e');
+    assert.equal(entryUrl('/nomad-oasis/api/v1','u','e',1),
+        '/nomad-oasis/gui/user/uploads/upload/id/u/entry/id/e');
+    assert.equal(entryUrl('/api/v1/','u','e',2),'/gui/v2/projects/u/entries/e');
+    assert.equal(entryUrl('/api/v1','u','a/b',2),'/gui/v2/projects/u/entries/a%2Fb');
+    assert.equal(entryUrl('/api/v1','','e',2),'');
+});
+
+test('Inventory Overview renders version-correct links for substrates, stacks and recent entries',()=>{
+    const fs = require('node:fs'), vm = require('node:vm');
+    const Life = require('../../src/pdi_nomad_plugin/mbe/pdi_lab/static/sample_lifecycle.js');
+    const source = fs.readFileSync(require('node:path').join(__dirname,
+        '../../src/pdi_nomad_plugin/mbe/pdi_lab/static/inventory.js'),'utf8');
+    function node() {
+        return {children:[],dataset:{},open:true,
+            appendChild(x){this.children.push(x);},
+            append(...items){this.children.push(...items);},
+            replaceChildren(){this.children=[];},
+            addEventListener(event,fn){this[event]=fn;}
+        };
+    }
+    for (const guiVersion of [1,2]) {
+        const list = node(), details = node(), rows = node(), card = node();
+        details.querySelector = ()=>list;
+        card.querySelector = ()=>details;
+        const context = vm.createContext({
+            window:{NOMAD_API_BASE:'/nomad-oasis/api/v1',NOMAD_GUI_VERSION:guiVersion},
+            PdiSampleLifecycle:Life,
+            document:{getElementById:id=>id==='recentRows'?rows:node(),
+                createElement:tag=>tag==='div'?card:node()}
+        });
+        vm.runInContext(source.slice(0,source.indexOf('async function refresh()')),context);
+        const expected = id=>guiVersion===2
+            ? '/nomad-oasis/gui/v2/projects/u/entries/'+id
+            : '/nomad-oasis/gui/user/uploads/upload/id/u/entry/id/'+id;
+        for (const id of ['substrate','stack']) {
+            context.renderMaterial('Material',[{id,uploadId:'u',name:id,size:'10×10'}]);
+            delete details.dataset.loaded;
+            details.toggle();
+            assert.ok(list.innerHTML.includes('href="'+expected(id)+'"'));
+            assert.ok(list.innerHTML.includes('target="_blank"'));
+        }
+        vm.runInContext("recent = [{id:'recent',upload:'u',name:'recent'}]; renderRecent()",context);
+        assert.equal(rows.children[0].children[1].children[0].href,expected('recent'));
+        assert.equal(rows.children[0].children[1].children[0].target,'_blank');
+    }
+});
+
+test('Inventory uses a narrower provenance projection and batches inherited process schemas', async () => {
+    const Life = require('../../src/pdi_nomad_plugin/mbe/pdi_lab/static/sample_lifecycle.js');
+    const old = global.fetch, requests = [];
+    global.fetch = async (_, req) => {
+        const body = JSON.parse(req.body);
+        requests.push(body);
+        const schema = body.query['section_defs.definition_qualified_name'];
+        const row = {entry_id:'one', archive:{data:{m_def:'derived',samples:[ref('s')]},metadata:{upload_id:'u'}}};
+        return {ok:true,json:async()=>({data:typeof schema === 'object' ? [row,row] : [],pagination:{}})};
+    };
+    try {
+        await Life.load('/api/v1',{profile:'inventory'});
+        for (const request of requests.slice(0,2)) {
+            const field = request.required.data;
+            for (const key of ['geometry','components','lab_id','parent_sample','processed','grown','tags'])
+                assert.ok(key in field, key);
+            for (const key of ['charge_id','crystal_id','crystal_properties','supplier_id','layers'])
+                assert.equal(field[key],undefined,key);
+        }
+        const result = await Life.query('/api/v1',['base','derived'],Life.fields(['samples']),false);
+        assert.equal(result.length,1);
+        assert.deepEqual(requests.at(-1).query['section_defs.definition_qualified_name'],{any:['base','derived']});
+        assert.deepEqual(requests.at(-1).required.data,{m_def:'*',samples:'*'});
+    } finally { global.fetch = old; }
+});
+
+test('Processing reads compact recipes and treatment references concurrently and reuses cuts', async () => {
+    const fs = require('node:fs'), vm = require('node:vm');
+    const Life = require('../../src/pdi_nomad_plugin/mbe/pdi_lab/static/sample_lifecycle.js');
+    const source = fs.readFileSync(require('node:path').join(__dirname,
+        '../../src/pdi_nomad_plugin/mbe/processing/static/app.js'),'utf8');
+    const section = (start,end) => source.slice(source.indexOf(start),source.indexOf(end));
+    const requests = [], pending = [];
+    const cut = sample('cut',Life.CUT,{parent_sample:ref('s'),children_samples:[ref('child')]});
+    const context = vm.createContext({
+        nomadApiBase:()=>'/api/v1',
+        recipeSchemas:{
+            cleaning:{schema:'recipe1',processSchema:'process1'},
+            annealing:{schema:'recipe2',processSchema:'process2'},
+            sample_cut:{processSchema:Life.CUT,kind:'sample_cut'}
+        },
+        PdiSampleLifecycle:{...Life,query:(base,schema,fields)=>{
+            requests.push({schema,fields});
+            return new Promise(resolve=>pending.push(()=>resolve([{
+                entry_id:schema,upload_id:'u',entry_name:schema,
+                data:{lab_id:schema,samples:[ref('s')]}
+            }])));
+        }},
+        sampleLifecycle:{cuts:[cut],...Life.build([sample('s',SUBSTRATE)],[],[],[cut])},
+        treatmentHistoryState:[],treatmentHistoryIndex:new Map(),historyBySample:new Map()
+    });
+    vm.runInContext(section('function treatmentDate(','function renderHistoryDetails(')+
+        section('async function loadRecipes(','async function loadUploads('),context);
+    const recipes = context.loadRecipes();
+    const history = context.loadTreatmentHistoryEntries();
+    assert.deepEqual(requests.map(r=>r.schema),['recipe1','recipe2','process1','process2']);
+    for (const {schema,fields} of requests) {
+        assert.equal(fields.steps,undefined);
+        assert.equal(fields.instruments,undefined);
+        assert.equal(fields.recipe,undefined);
+        if (schema.startsWith('process')) assert.equal(fields.samples,'*');
+    }
+    pending.forEach(resolve=>resolve());
+    assert.equal((await recipes).length,2);
+    context.replaceTreatmentHistory(await history);
+    const first = context.treatmentHistoryForSubstrate({entryId:'s'});
+    assert.equal(first.length,3);
+    assert.equal(context.treatmentHistoryForSubstrate({entryId:'s'}),first);
+    context.replaceTreatmentHistory([]);
+    assert.equal(context.treatmentHistoryForSubstrate({entryId:'s'}).length,1);
+});
+
+test('Processing renders at most 100 sample rows, preserves off-page selection and clamps pages', () => {
+    const fs = require('node:fs'), vm = require('node:vm');
+    const source = fs.readFileSync(require('node:path').join(__dirname,
+        '../../src/pdi_nomad_plugin/mbe/processing/static/app.js'),'utf8');
+    function node() {
+        return {children:[], appendChild(x){this.children.push(x);},
+            addEventListener(){},set innerHTML(value){this.children=[];}};
+    }
+    const ids = ['substrateResults','samplePagination','samplePrevious','sampleNext','samplePageLabel','substrateStatus'];
+    const elements = Object.fromEntries(ids.map(id=>[id,node()]));
+    const all = Array.from({length:251},(_,i)=>({entryId:String(i),labId:String(i),selected:i===150}));
+    let filtered = all;
+    const context = vm.createContext({
+        document:{getElementById:id=>elements[id],createElement:()=>node()},
+        substrates:all,filteredSubstrates:()=>filtered,populateChargeIds(){},
+        treatmentHistoryForSubstrate:()=>[],processingCutHistoryByEntry:new Map(),
+        processingCutUnavailable:()=>false,processingCutShortId:s=>s.labId,substrateStatus:()=> 'unprocessed'
+    });
+    vm.runInContext(source.slice(source.indexOf('const samplePageSize'),source.indexOf('// NOMAD Geometry subclasses')),context);
+    context.renderSubstrates();
+    assert.equal(elements.substrateResults.children.length,100);
+    assert.equal(elements.samplePageLabel.textContent,'1–100 of 251');
+    vm.runInContext('samplePage=samplePageForIndex(150); renderSubstrates()',context);
+    assert.equal(elements.samplePageLabel.textContent,'101–200 of 251');
+    assert.equal(elements.substrateResults.children[50].children[0].checked,true);
+    vm.runInContext('samplePage=2; renderSubstrates()',context);
+    assert.equal(elements.substrateResults.children.length,51);
+    assert.equal(elements.sampleNext.disabled,true);
+    filtered = all.slice(0,5);
+    context.resetSamplePage();
+    assert.equal(elements.substrateResults.children.length,5);
+    assert.equal(elements.samplePagination.hidden,true);
+    assert.equal(all[150].selected,true);
+});

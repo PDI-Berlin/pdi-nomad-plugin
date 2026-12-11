@@ -36,10 +36,7 @@ function refId(ref) {
 }
 
 function entryUrl(id, uploadId) {
-    if (!id || !uploadId) return '';
-    return API.replace(/\/api\/v1$/, '') +
-        '/gui/user/uploads/upload/id/' + encodeURIComponent(uploadId) +
-        '/entry/id/' + encodeURIComponent(id);
+    return PdiSampleLifecycle.entryUrl(API, uploadId, id, window.NOMAD_GUI_VERSION);
 }
 
 async function post(path, body) {
@@ -284,16 +281,14 @@ async function refresh() {
     void loadRecent();
 
     try {
-        const schemas = [
-            ...new Set(Object.values(OPERATIONS).flat())
-        ];
+        // One compact, paginated lookup per operation category; inherited
+        // schemas may match the same entry, which query() deduplicates.
+        const categories = Object.entries(OPERATIONS);
         const [lifecycle, results] = await Promise.all([
-            PdiSampleLifecycle.load(API),
-            Promise.all(schemas.map(archives))
+            PdiSampleLifecycle.load(API, {profile:'inventory'}),
+            Promise.all(categories.map(([,schemas]) => archives(schemas)))
         ]);
-        const catalog = new Map(
-            schemas.map((schema,index) => [schema,results[index]])
-        );
+        const catalog = new Map();
 
         catalog.set(SUBSTRATE, lifecycle.samples
             .filter(e => e.data.m_def === SUBSTRATE)
@@ -323,14 +318,12 @@ async function refresh() {
         }
 
         const operations = {};
-        for (const [key,types] of Object.entries(OPERATIONS)) {
+        for (const [index,[key]] of categories.entries()) {
             const ids = new Set();
-            for (const schema of types) {
-                for (const record of catalog.get(schema)) {
-                    for (const sample of record.data.samples || []) {
-                        const id = refId(sample);
-                        if (id) ids.add(id);
-                    }
+            for (const record of results[index]) {
+                for (const sample of record.data.samples || []) {
+                    const id = refId(sample);
+                    if (id) ids.add(id);
                 }
             }
             operations[key] = ids;

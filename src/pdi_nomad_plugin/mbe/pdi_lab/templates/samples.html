@@ -7,84 +7,140 @@
 <style>
 *{box-sizing:border-box}body{margin:0;padding:22px;background:#faf8fc;color:#241931;font:14px system-ui,sans-serif}
 h1{margin:0;font-size:25px}h2{margin:24px 0 10px;font-size:18px}
-p{color:#776c7f}.bar{display:flex;gap:10px;flex-wrap:wrap;margin:18px 0}
-input,button{padding:9px;border:1px solid #d8cce1;border-radius:8px;background:white;font:inherit}
-input{flex:1;min-width:160px}button{cursor:pointer}.tablewrap{overflow:auto;border:1px solid #e7deeb;border-radius:10px;background:white}
-table{border-collapse:collapse;width:100%;text-align:left}th,td{padding:10px;border-bottom:1px solid #eee8f0}
-th{background:#f4eef9;white-space:nowrap}a{color:#653c8a}#status{min-height:1.5em}
+p{color:#776c7f}
+button,select{padding:9px;border:1px solid #d8cce1;border-radius:8px;background:white;font:inherit}
+button{cursor:pointer}a{color:#653c8a}
+[hidden]{display:none!important}
+#catalog{position:sticky;top:0;z-index:4;background:#faf8fc;padding:8px 0;border-bottom:1px solid #e7deeb}
+.bar{display:flex;align-items:end;gap:12px;flex-wrap:wrap;margin:8px 0 2px}
+.bar label{display:grid;gap:3px;font-size:12px;color:#776c7f}
+.bar select{width:205px;max-width:100%;color:#241931}
+#status{font-size:12px;margin:6px 0}
+.dossier-layout{display:grid;grid-template-columns:190px minmax(0,1fr);gap:16px;align-items:start}
+.dossier-menu{position:sticky;top:var(--catalog-height,125px);max-height:calc(100vh - var(--catalog-height,125px) - 12px);overflow:auto;border:1px solid #e7deeb;border-radius:10px;background:#f4eef9;padding:10px;display:grid;gap:6px}
+.dossier-menu button{text-align:left}.dossier-menu button:disabled{color:#a298aa;background:#eee9f2;cursor:default}
+.dossier-menu select{max-width:100%;font:inherit;padding:8px;border:1px solid #d8cce1;border-radius:6px}
+.dossier-panel{margin:0 0 16px;border:1px solid #e7deeb;background:white;border-radius:10px;overflow:hidden}
+.dossier-panel summary{position:relative;font-weight:650;background:#f4eef9;padding:12px 48px 12px 12px;cursor:pointer}
+.dossier-close{position:absolute;right:9px;top:50%;transform:translateY(-50%);width:28px;height:28px;padding:0;border:1px solid transparent;border-radius:6px;background:transparent;color:#653c8a;font-size:21px;line-height:1}
+.dossier-close:hover{background:#e5d7ef;border-color:#d8cce1}
+.dossier-close:focus-visible{outline:2px solid #653c8a;outline-offset:1px}
+.dossier-panel-body{padding:12px}.dossier-content{min-width:0}
+.dossier-dataset{border:1px solid #e7deeb;border-radius:8px;padding:12px;margin-bottom:10px;overflow-wrap:anywhere}
+.dossier-dataset img{max-width:100%;max-height:520px;object-fit:contain;display:block;margin:8px 0}
+.dossier-scope{font-size:12px;margin:0;color:#653c8a}.dossier-plot{min-height:240px;width:100%}
+.dossier-map-plot{max-width:560px;height:460px;margin:0 auto}
+.dossier-xrd-row{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+.dossier-xrd-pair{grid-template-columns:repeat(2,minmax(0,1fr))}
+.dossier-xrd-cell{min-width:0;overflow:hidden}
+.dossier-xrd-cell h4{margin:12px 0 0}
+.dossier-dataset{container-type:inline-size}
+@container (max-width:680px){.dossier-xrd-pair{grid-template-columns:minmax(0,1fr)}}
+.layer-table-wrap{overflow-x:auto;border:1px solid #e7deeb;border-radius:8px}
+.layer-table{width:100%;border-collapse:collapse;text-align:left;font-size:13px}
+.layer-table th,.layer-table td{padding:7px 10px;border-bottom:1px solid #eee8f0;vertical-align:top}
+.layer-table th{background:#f4eef9;white-space:nowrap;font-weight:650}
+.layer-table tbody tr:nth-child(even){background:#faf8fc}
+.layer-table tbody tr:last-child td{border-bottom:0}
+.layer-table td:first-child,.layer-table td:nth-child(3){white-space:nowrap}
+.layer-stored{font-size:11px;color:#776c7f;margin-top:3px}
+
+@media(max-width:600px){.dossier-layout{grid-template-columns:122px minmax(0,1fr);gap:8px}.dossier-menu{padding:5px}.dossier-menu button{padding:6px;font-size:12px}}
 </style>
 </head>
 <body>
-<h1>Sample Database</h1>
-<p>Thin Film Stacks grouped by linked MBE growth provenance. Historical entries are retained.</p>
-<div class="bar"><input id="search" type="search" placeholder="Search Sample ID or Growth Run ID"><button id="refresh" type="button">Refresh NOMAD</button></div>
+<div id="catalog"><h1>Sample Database</h1>
+<div class="bar">
+<label for="runSelect">Growth Run ID<select id="runSelect"><option value="">Select growth run</option></select></label>
+<label for="sampleSelect">Sample ID<select id="sampleSelect" disabled><option value="">Select sample</option></select></label>
+<button id="refresh" type="button">Refresh NOMAD</button>
+</div>
 <p id="status" role="status">Loading NOMAD samples…</p>
-<h2>Growth-related Thin Film Stacks · <span id="grownCount">—</span></h2>
-<div class="tablewrap"><table><thead><tr><th>Sample ID</th><th>Growth Run ID(s)</th><th>Growth origin</th><th>Sample state</th></tr></thead><tbody id="grown"></tbody></table></div>
-<h2>General Thin Film Stacks · <span id="generalCount">—</span></h2>
-<p>Stacks without a linked MBE growth output in their provenance.</p>
-<div class="tablewrap"><table><thead><tr><th>Sample ID</th><th>Growth Run ID(s)</th><th>Growth origin</th><th>Sample state</th></tr></thead><tbody id="general"></tbody></table></div>
+</div>
+<div id="dossierHost"></div>
 <script src="static/sample_lifecycle.js"></script>
+<script src="static/sample_details.js"></script>
 <script>
 'use strict';
 const el = id => document.getElementById(id);
-let rows = [];
-function render() {
-    const search = el('search').value.trim().toLowerCase();
-    for (const key of ['grown', 'general']) {
-        const body = el(key);
-        const visible = rows.filter(r => r.group === key &&
-            [r.name, ...r.runs].join(' ').toLowerCase().includes(search));
-        el(key + 'Count').textContent = visible.length;
-        body.replaceChildren();
-        for (const row of visible) {
-            const tr = document.createElement('tr');
-            for (const value of [row.name, row.runs.join(', ') || '—', row.relation, row.state]) {
-                const td = document.createElement('td');
-                td.textContent = value;
-                tr.appendChild(td);
-            }
-            body.appendChild(tr);
-        }
-        if (!visible.length) {
-            const tr = document.createElement('tr');
-            const td = document.createElement('td');
-            td.colSpan = 4;
-            td.textContent = 'No matching Thin Film Stacks.';
-            tr.appendChild(td);
-            body.appendChild(tr);
-        }
+let groups=[], catalog, generation=0, runRequest=0, sampleRequest=0;
+function options(select, placeholder, items, selected) {
+    select.replaceChildren(new Option(placeholder,''));
+    for (const item of items) select.add(new Option(item.label,item.value));
+    select.value = items.some(item=>item.value===selected) ? selected : '';
+}
+function clearDossier() {
+    el('dossierHost').dataset.sample='';
+    el('dossierHost').replaceChildren();
+}
+async function renderSamples(selected='') {
+    const run=el('runSelect').value, current=catalog, token=++runRequest;
+    ++sampleRequest;clearDossier();
+    options(el('sampleSelect'),'Select sample',[],'');
+    el('sampleSelect').disabled=true;
+    if(!run){el('status').textContent=groups.length+' growth run(s)';return;}
+    el('status').textContent='Loading samples for '+run+'…';
+    try {
+        const samples=await current.runSamples(run);
+        if(current!==catalog||token!==runRequest)return;
+        options(el('sampleSelect'),'Select sample',samples.map(s=>({label:s.name,value:s.id})),selected);
+        el('sampleSelect').disabled=!samples.length;
+        el('status').textContent=groups.length+' growth run(s) · '+samples.length+' sample(s) in '+run;
+        openSelected();
+    } catch(error) {
+        if(current===catalog&&token===runRequest)el('status').textContent='Failed to load samples: '+error.message;
+    }
+}
+async function openSelected() {
+    const id=el('sampleSelect').value,current=catalog,token=++sampleRequest;
+    clearDossier();
+    if(!id)return;
+    const host=el('dossierHost');
+    host.textContent='Loading selected sample provenance…';
+    try {
+        const life=await current.sampleLife(id);
+        if(current!==catalog||token!==sampleRequest)return;
+        PdiSampleDetails.mount({life,id,base:window.NOMAD_API_BASE,host,cache:current});
+    } catch(error) {
+        if(current===catalog&&token===sampleRequest)host.textContent='Failed to load sample: '+error.message;
     }
 }
 async function load() {
-    el('refresh').disabled = true;
-    el('status').textContent = 'Loading NOMAD samples…';
+    const run=el('runSelect').value, sample=el('sampleSelect').value, token=++generation;
+    ++runRequest;++sampleRequest;
+    clearDossier();
+    const current=PdiSampleDetails.createCatalog(window.NOMAD_API_BASE);
+    catalog=current;
+    el('refresh').disabled=true;
+    el('runSelect').disabled=true;
+    el('sampleSelect').disabled=true;
+    options(el('sampleSelect'),'Select sample',[],'');
+    el('status').textContent='Loading growth runs…';
     try {
-        const lifecycle = await PdiSampleLifecycle.load(window.NOMAD_API_BASE);
-        rows = lifecycle.samples.filter(e => e.data.m_def === PdiSampleLifecycle.STACK)
-            .map(e => {
-                const id = e.entry_id;
-                const starting = lifecycle.isStartingStack(id);
-                return {
-                    name: e.data.lab_id || e.data.name || id,
-                    runs: lifecycle.growthRunsFor(id),
-                    group: starting ? 'general' : 'grown',
-                    relation: starting ? 'No linked run' : lifecycle.outputs.has(id) ? 'Direct growth output' : 'Growth ancestor',
-                    state: lifecycle.consumed.has(id) ? 'Historical state' : 'Current sample'
-                };
-            }).sort((a, b) => a.name.localeCompare(b.name, undefined, {numeric:true}));
-        render();
-        el('status').textContent = rows.length + ' Thin Film Stack(s) loaded.';
-    } catch (error) {
-        rows = [];
-        render();
-        el('status').textContent = 'Failed to load samples: ' + error.message;
+        groups=await current.runs();
+        if(token!==generation)return;
+        options(el('runSelect'),'Select growth run',groups.map(g=>({label:g.run,value:g.run})),run);
+        el('runSelect').disabled=!groups.length;
+        el('status').textContent=groups.length+' growth run(s)';
+        if(el('runSelect').value)await renderSamples(sample);
+    } catch(error) {
+        if(token!==generation)return;
+        groups=[];
+        options(el('runSelect'),'Select growth run',[],'');
+        el('status').textContent='Failed to load growth runs: '+error.message;
     } finally {
-        el('refresh').disabled = false;
+        if(token===generation){
+            el('runSelect').disabled=!groups.length;
+            el('refresh').disabled=false;
+        }
     }
 }
-el('refresh').addEventListener('click', load);
-el('search').addEventListener('input', render);
+el('runSelect').addEventListener('change',()=>renderSamples());
+el('sampleSelect').addEventListener('change',openSelected);
+el('refresh').addEventListener('click',load);
+if(window.ResizeObserver) new ResizeObserver(()=>{
+    document.documentElement.style.setProperty('--catalog-height',el('catalog').offsetHeight+'px');
+}).observe(el('catalog'));
 load();
 </script>
 </body>

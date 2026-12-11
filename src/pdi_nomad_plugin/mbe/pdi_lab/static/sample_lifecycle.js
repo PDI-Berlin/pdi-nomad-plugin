@@ -11,6 +11,15 @@
     const EXP = 'pdi_nomad_plugin.mbe.processes.ExperimentMbePDI';
     const HOLDER = 'pdi_nomad_plugin.mbe.instrument.FilledSubstrateHolderPDI';
     const CUT = 'pdi_nomad_plugin.general.schema.SampleCutPDI';
+    function entryUrl(base, uploadId, entryId, guiVersion) {
+        if (!uploadId || !entryId) return '';
+        const prefix = base.replace(/\/api\/v1\/?$/, '');
+        const upload = encodeURIComponent(uploadId);
+        const entry = encodeURIComponent(entryId);
+        return Number(guiVersion) >= 2
+            ? prefix + '/gui/v2/projects/' + upload + '/entries/' + entry
+            : prefix + '/gui/user/uploads/upload/id/' + upload + '/entry/id/' + entry;
+    }
     function refId(ref) {
         return typeof ref === 'object' && ref ? refId(ref.reference) :
             typeof ref === 'string' ? ref.match(/\/archive\/([^/#?]+)/)?.[1] || null : null;
@@ -134,7 +143,7 @@
             return entry.data.m_def === STACK && [...ancestry(idOf(entry))].some(id => outputs.has(id))
                 ? 'growth_sample' : entry.data.m_def;
         }
-        return {byId, parents, consumed, outputs, growthDescendants, ancestry, historyApplies, rootFields, available, growthRunsFor, sampleCategory,
+        return {byId, byHolder, parents, consumed, outputs, growthDescendants, ancestry, historyApplies, rootFields, available, growthRunsFor, sampleCategory,
             isStartingStack: id => ![...ancestry(id)].some(x => outputs.has(x))};
     }
     async function query(base, schema, fields = '*', exact = true) {
@@ -146,7 +155,7 @@
             const response = await fetch(base + '/entries/archive/query', {
                 method: 'POST', headers: {'Content-Type': 'application/json'},
                 body: JSON.stringify({owner: 'visible',
-                    query: {'section_defs.definition_qualified_name': schema},
+                    query: {'section_defs.definition_qualified_name': Array.isArray(schema) ? {any:schema} : schema},
                     pagination, required: {metadata: {entry_name: '*', upload_id: '*', mainfile: '*'}, data: fields}})
             });
             if (!response.ok) throw new Error('Sample provenance query failed: ' + schema + ' HTTP ' + response.status);
@@ -156,7 +165,7 @@
                 const id = row.entry_id || metadata.entry_id;
                 if (!id || seen.has(id)) continue;
                 if (!archive.data?.m_def) throw new Error('Missing sample provenance archive or schema: ' + id);
-                if (exact && archive.data.m_def !== schema) continue;
+                if (exact && !(Array.isArray(schema) ? schema.includes(archive.data.m_def) : archive.data.m_def === schema)) continue;
                 seen.add(id);
                 rows.push({entry_id: id, upload_id: row.upload_id || metadata.upload_id,
                     entry_name: metadata.entry_name, mainfile: metadata.mainfile, data: archive.data});
@@ -202,16 +211,23 @@
         }
         return [...found];
     }
-    async function load(base) {
+    // Inventory has no orientation, supplier or charge filters. Keep only the
+    // fields needed for availability, material, sizes and reference matching.
+    const inventoryFields = fields([
+        'lab_id', 'name', 'datetime', 'parent_sample', 'geometry', 'components',
+        'material', 'chemical_formula', 'processed', 'grown', 'tags'
+    ]);
+    async function load(base, {profile = 'processing'} = {}) {
+        const projection = profile === 'inventory' ? inventoryFields : sampleFields;
         const [subs, stacks, experiments, holders, cuts] = await Promise.all([
-            query(base, SUBSTRATE, sampleFields),
-            query(base, STACK, {...sampleFields, substrate:'*'}),
+            query(base, SUBSTRATE, projection),
+            query(base, STACK, {...projection, substrate:'*'}),
             query(base, EXP, fields(['lab_id', 'datetime', 'samples', 'substrate_holder'])),
-            query(base, HOLDER, fields(['positions'])),
+            query(base, HOLDER, fields(['positions', 'lab_id', 'name'])),
             query(base, CUT, fields(['name', 'lab_id', 'datetime', 'parent_sample', 'children_samples', 'number_of_samples']))
         ]);
         const samples = [...subs, ...stacks];
-        return {samples, cuts, ...build(samples, experiments, holders, cuts)};
+        return {samples, cuts, experiments, ...build(samples, experiments, holders, cuts)};
     }
-    return {SUBSTRATE, STACK, EXP, HOLDER, CUT, refId, build, load, query, fields, treatmentFields, indexTreatments, treatmentsForSample};
+    return {SUBSTRATE, STACK, EXP, HOLDER, CUT, entryUrl, refId, build, load, query, fields, treatmentFields, indexTreatments, treatmentsForSample};
 });

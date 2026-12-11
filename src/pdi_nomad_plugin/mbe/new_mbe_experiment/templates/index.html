@@ -14,6 +14,10 @@
         <div class="card workflow-card">
             <h2>Holder setup</h2>
 
+            <button id="startNewExperimentButton" class="secondary full-width" type="button" style="display:none;" onclick="startNewExperiment()">
+                Start new experiment
+            </button>
+
             <label for="holderSelect">1.) Holder</label>
             <select id="holderSelect" onchange="selectHolder()">
                 <option value="">Loading holders...</option>
@@ -72,9 +76,6 @@
                 Save filled holder first, then experiment. The original normalizer creates Layer 1; later layers are linked after processing.
             </p>
 
-            <button id="startNewExperimentButton" class="secondary full-width" type="button" style="display:none;" onclick="startNewExperiment()">
-                Start new experiment
-            </button>
 
             <div class="experiment-id">
                 <strong>Combined ID</strong><br>

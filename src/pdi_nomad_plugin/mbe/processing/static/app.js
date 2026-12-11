@@ -78,6 +78,7 @@ let substrates = [];
 let recipes = [];
 let treatmentHistoryState = [];
 let treatmentHistoryIndex = new Map();
+const historyBySample = new Map();
 let processCounter = 0;
 
 function nomadArchiveReference(uploadId, entryId) {
@@ -221,24 +222,38 @@ function treatmentDate(treatment) {
     return data.datetime || data.starting_time || data.start_time || data.ending_time || '';
 }
 
+// Counts and inheritance need only references and dates; the history panel
+// already displays the name and date, so avoid a second request for those.
 async function loadTreatmentHistoryEntries() {
-    const treatments = [];
-    for (const [type, definition] of Object.entries(recipeSchemas)) {
-        if (!definition.processSchema) continue;
-        const entries = await PdiSampleLifecycle.query(nomadApiBase(), definition.processSchema, PdiSampleLifecycle.treatmentFields, false);
-        entries.forEach(function(entry) {
-            treatments.push({
-                entryId: entry.entry_id,
-                uploadId: entry.upload_id,
-                entryName: entry.entry_name || entry.entry_id,
-                mainfile: entry.mainfile || '',
-                type: type,
-                label: definition.label || type,
-                data: entry.data || {}
-            });
-        });
-    }
-    return treatments;
+    const groups = await Promise.all(Object.entries(recipeSchemas).map(async ([type, definition]) => {
+        if (!definition.processSchema || type === 'sample_cut') return [];
+        const entries = await PdiSampleLifecycle.query(nomadApiBase(), definition.processSchema,
+            PdiSampleLifecycle.fields(['samples', 'datetime', 'starting_time', 'start_time', 'ending_time']), false);
+        return entries.map(entry => ({
+            entryId: entry.entry_id,
+            uploadId: entry.upload_id,
+            entryName: entry.entry_name || entry.entry_id,
+            mainfile: entry.mainfile || '',
+            type,
+            label: definition.label || type,
+            data: entry.data || {}
+        }));
+    }));
+    return groups.flat();
+}
+
+function replaceTreatmentHistory(entries) {
+    // The lifecycle catalog already fetched all cuts. Reuse those entries
+    // instead of reading them a second time for processing history.
+    const cuts = (sampleLifecycle?.cuts || []).map(entry => ({
+        entryId: entry.entry_id, uploadId: entry.upload_id,
+        entryName: entry.entry_name || entry.entry_id, mainfile: entry.mainfile || '',
+        type:'sample_cut', label:recipeSchemas.sample_cut?.label || 'Sample Cut',
+        data:entry.data
+    }));
+    treatmentHistoryState = [...entries, ...cuts];
+    treatmentHistoryIndex = PdiSampleLifecycle.indexTreatments(treatmentHistoryState);
+    historyBySample.clear();
 }
 
 function formatProcessingDateTime(value) {
@@ -264,6 +279,7 @@ function formatProcessingDateTime(value) {
 
 function treatmentHistoryForSubstrate(substrate) {
     // Follow verified Sample Cut parent links without changing NOMAD archives.
+    if (historyBySample.has(substrate.entryId)) return historyBySample.get(substrate.entryId);
     const rows = PdiSampleLifecycle.treatmentsForSample(
         treatmentHistoryIndex, sampleLifecycle, substrate.entryId, treatmentDate
     ).map(treatment => ({treatment}));
@@ -272,6 +288,7 @@ function treatmentHistoryForSubstrate(substrate) {
         return String(treatmentDate(a.treatment))
             .localeCompare(String(treatmentDate(b.treatment)));
     });
+    historyBySample.set(substrate.entryId, rows);
     return rows;
 }
 
@@ -502,24 +519,18 @@ async function loadSubstrates() {
 // Adapt *existing* legacy library-template geometry for display/validation only.
 // Archived cut-template geometry is for read-only display; no cut schema is registered.
 async function loadRecipes() {
-    const result = [];
-    for (const [type, definition] of Object.entries(recipeSchemas)) {
-        if (definition.kind === 'sample_cut' || !definition.schema) continue;
-        const entries = await queryEntries(definition.schema, 200, [
-            'entry_id', 'upload_id', 'entry_name', 'data.name', 'data.lab_id',
-            'data.steps', 'data.instruments'
-        ]);
-        entries.forEach(function(entry) {
-            const data = entry.data || {};
-            result.push({
-                type: type,
-                entryId: entry.entry_id,
-                uploadId: entry.upload_id,
-                name: data.lab_id || data.name || entry.entry_name || entry.entry_id
-            });
-        });
-    }
-    return result;
+    const groups = await Promise.all(Object.entries(recipeSchemas).map(async ([type, definition]) => {
+        if (definition.kind === 'sample_cut' || !definition.schema) return [];
+        const entries = await PdiSampleLifecycle.query(nomadApiBase(), definition.schema,
+            PdiSampleLifecycle.fields(['name', 'lab_id']), false);
+        return entries.map(entry => ({
+            type,
+            entryId: entry.entry_id,
+            uploadId: entry.upload_id,
+            name: entry.data.lab_id || entry.data.name || entry.entry_name || entry.entry_id
+        }));
+    }));
+    return groups.flat();
 }
 
 async function loadUploads() {
@@ -679,13 +690,32 @@ function populateChargeIds() {
     select.value = unique.get(previous) || '';
 }
 
+const samplePageSize = 100;
+let samplePage = 0;
+function samplePageForIndex(index) {
+    return Math.max(0, Math.floor(index / samplePageSize));
+}
+function resetSamplePage() {
+    samplePage = 0;
+    renderSubstrates();
+}
 function renderSubstrates() {
     populateChargeIds();
     const container = document.getElementById('substrateResults');
     const visible = filteredSubstrates();
     container.innerHTML = '';
+    const pages = Math.max(1, Math.ceil(visible.length / samplePageSize));
+    samplePage = Math.max(0, Math.min(samplePage, pages - 1));
+    const offset = samplePage * samplePageSize;
+    const displayed = visible.slice(offset, offset + samplePageSize);
+    const pager = document.getElementById('samplePagination');
+    pager.hidden = pages === 1;
+    document.getElementById('samplePrevious').disabled = samplePage === 0;
+    document.getElementById('sampleNext').disabled = samplePage >= pages - 1;
+    document.getElementById('samplePageLabel').textContent =
+        (visible.length ? offset + 1 : 0) + '–' + (offset + displayed.length) + ' of ' + visible.length;
 
-    visible.forEach(function(substrate) {
+    displayed.forEach(function(substrate) {
         const history = treatmentHistoryForSubstrate(substrate)
             .filter(row => row.treatment.type !== 'sample_cut');
         const cutHistory =
@@ -1342,6 +1372,7 @@ function selectIncomingSubstrate(entryId) {
         option.value && matchesExtendedCharge(selected, option.value)
     );
     chargeSelect.value = chargeOption?.value || '';
+    samplePage = samplePageForIndex(filteredSubstrates().findIndex(item => item.entryId === entryId));
 
     renderSubstrates();
 
@@ -1504,8 +1535,7 @@ function refreshProcessingData(options) {
         });
 
         substrates = freshSubstrates;
-        treatmentHistoryState = freshHistory;
-        treatmentHistoryIndex = PdiSampleLifecycle.indexTreatments(freshHistory);
+        replaceTreatmentHistory(freshHistory);
 
         if (catalogs) {
             recipes = freshRecipes;
@@ -1529,9 +1559,7 @@ function refreshProcessingData(options) {
         );
         populateFilter(
             'sampleSizeFilter',
-            substrates.flatMap(function(item) {
-                return [item.crystalId, item.chargeId];
-            })
+            substrates.map(item => substrateSampleSize(item.geometry))
         );
         populateFilter(
             'orientationFilter',
@@ -1593,19 +1621,19 @@ window.addEventListener('message', function(event) {
 
 
 async function initialise() {
-    document.getElementById('sampleTypeFilter').addEventListener('change', renderSubstrates);
+    document.getElementById('sampleTypeFilter').addEventListener('change', resetSamplePage);
     try {
         document.getElementById('substrateStatus').textContent = 'Loading samples...';
 
-        // Load uploads independently, even if a catalog request fails.
-        await loadUploads();
-        recipeSchemas = await loadProcessTypes();
-
+        // Uploads, lifecycle and the process type request are independent.
+        const uploadsReady = loadUploads();
+        const typesReady = loadProcessTypes().then(types => { recipeSchemas = types; });
         const catalogResults = await Promise.allSettled([
             loadSubstrates(),
-            loadRecipes(),
-            loadTreatmentHistoryEntries()
+            typesReady.then(loadRecipes),
+            typesReady.then(loadTreatmentHistoryEntries)
         ]);
+        await uploadsReady;
 
         const catalogNames = ['Substrates', 'Recipes', 'Process history'];
         const catalogErrors = [];
@@ -1623,9 +1651,8 @@ async function initialise() {
             ? catalogResults[0].value : [];
         recipes = catalogResults[1].status === 'fulfilled'
             ? catalogResults[1].value : [];
-        treatmentHistoryState = catalogResults[2].status === 'fulfilled'
-            ? catalogResults[2].value : [];
-        treatmentHistoryIndex = PdiSampleLifecycle.indexTreatments(treatmentHistoryState);
+        replaceTreatmentHistory(catalogResults[2].status === 'fulfilled'
+            ? catalogResults[2].value : []);
 
         window.processingCatalogErrors = catalogErrors;
         populateFilter('materialFilter', substrates.map(function(s) { return s.material; }));
@@ -1669,8 +1696,10 @@ async function initialise() {
     }
 }
 
-document.getElementById('chargeIdFilter').addEventListener('change', renderSubstrates);
-['materialFilter', 'sampleSizeFilter', 'orientationFilter', 'statusFilter'].forEach(function(id) { document.getElementById(id).addEventListener('change', renderSubstrates); });
+document.getElementById('chargeIdFilter').addEventListener('change', resetSamplePage);
+['materialFilter', 'sampleSizeFilter', 'orientationFilter', 'statusFilter'].forEach(function(id) { document.getElementById(id).addEventListener('change', resetSamplePage); });
+document.getElementById('samplePrevious').addEventListener('click', () => { samplePage--; renderSubstrates(); });
+document.getElementById('sampleNext').addEventListener('click', () => { samplePage++; renderSubstrates(); });
 document.getElementById('selectAllButton').addEventListener('click', function() {
     filteredSubstrates().forEach(function(substrate) {
         if (!processingCutUnavailable(substrate)) {

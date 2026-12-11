@@ -1,3 +1,4 @@
+from hashlib import sha256
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -79,11 +80,26 @@ async def index():
     html = (TEMPLATE_DIR / 'index.html').read_text(encoding='utf-8')
     api_base = config.services.api_base_path.rstrip('/') + '/api/v1'
     injection = f'<script>window.NOMAD_API_BASE = {api_base!r};</script>'
-    return html.replace(
+    html = html.replace(
         '<script src="static/app.js"></script>',
         injection + '<script src="static/app.js"></script>',
         1,
     )
+    for filename, path in (
+        ('app.js', STATIC_DIR / 'app.js'),
+        (
+            'sample_lifecycle.js',
+            BASE_DIR.parent / 'pdi_lab' / 'static' / 'sample_lifecycle.js',
+        ),
+    ):
+        marker = f'<script src="static/{filename}"></script>'
+        fingerprint = sha256(path.read_bytes()).hexdigest()[:16]
+        if html.count(marker) != 1:
+            raise RuntimeError(f'Dashboard script marker missing: {filename}')
+        html = html.replace(
+            marker, f'<script src="static/{filename}?v={fingerprint}"></script>'
+        )
+    return HTMLResponse(html, headers={'Cache-Control': 'no-store'})
 
 
 @app.get('/static/styles.css')
