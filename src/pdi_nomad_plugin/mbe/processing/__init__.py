@@ -9,7 +9,7 @@ class ProcessingDashboardEntryPoint(DashboardEntryPoint):
 
 
 processing = ProcessingDashboardEntryPoint(
-    name='Processing',
+    name='Sample Processing',
     description='Apply processes to substrates and samples.',
     id_url_safe='processing',
     launch_modes=['embedded', 'tab'],

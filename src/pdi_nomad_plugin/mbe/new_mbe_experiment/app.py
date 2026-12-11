@@ -73,3 +73,11 @@ async def mbe_nomad_write_javascript():
         STATIC_DIR / 'mbe_nomad_write.js',
         media_type='application/javascript',
     )
+
+
+@app.get('/static/sample_lifecycle.js')
+async def sample_lifecycle_javascript():
+    return FileResponse(
+        BASE_DIR.parent / 'pdi_lab' / 'static' / 'sample_lifecycle.js',
+        media_type='application/javascript',
+    )

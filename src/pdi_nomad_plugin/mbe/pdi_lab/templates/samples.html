@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sample Database</title>
+<style>
+*{box-sizing:border-box}body{margin:0;padding:22px;background:#faf8fc;color:#241931;font:14px system-ui,sans-serif}
+h1{margin:0;font-size:25px}h2{margin:24px 0 10px;font-size:18px}
+p{color:#776c7f}.bar{display:flex;gap:10px;flex-wrap:wrap;margin:18px 0}
+input,button{padding:9px;border:1px solid #d8cce1;border-radius:8px;background:white;font:inherit}
+input{flex:1;min-width:160px}button{cursor:pointer}.tablewrap{overflow:auto;border:1px solid #e7deeb;border-radius:10px;background:white}
+table{border-collapse:collapse;width:100%;text-align:left}th,td{padding:10px;border-bottom:1px solid #eee8f0}
+th{background:#f4eef9;white-space:nowrap}a{color:#653c8a}#status{min-height:1.5em}
+</style>
+</head>
+<body>
+<h1>Sample Database</h1>
+<p>Thin Film Stacks grouped by linked MBE growth provenance. Historical entries are retained.</p>
+<div class="bar"><input id="search" type="search" placeholder="Search Sample ID or Growth Run ID"><button id="refresh" type="button">Refresh NOMAD</button></div>
+<p id="status" role="status">Loading NOMAD samples…</p>
+<h2>Growth-related Thin Film Stacks · <span id="grownCount">—</span></h2>
+<div class="tablewrap"><table><thead><tr><th>Sample ID</th><th>Growth Run ID(s)</th><th>Growth origin</th><th>Sample state</th></tr></thead><tbody id="grown"></tbody></table></div>
+<h2>General Thin Film Stacks · <span id="generalCount">—</span></h2>
+<p>Stacks without a linked MBE growth output in their provenance.</p>
+<div class="tablewrap"><table><thead><tr><th>Sample ID</th><th>Growth Run ID(s)</th><th>Growth origin</th><th>Sample state</th></tr></thead><tbody id="general"></tbody></table></div>
+<script src="static/sample_lifecycle.js"></script>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+let rows = [];
+function render() {
+    const search = el('search').value.trim().toLowerCase();
+    for (const key of ['grown', 'general']) {
+        const body = el(key);
+        const visible = rows.filter(r => r.group === key &&
+            [r.name, ...r.runs].join(' ').toLowerCase().includes(search));
+        el(key + 'Count').textContent = visible.length;
+        body.replaceChildren();
+        for (const row of visible) {
+            const tr = document.createElement('tr');
+            for (const value of [row.name, row.runs.join(', ') || '—', row.relation, row.state]) {
+                const td = document.createElement('td');
+                td.textContent = value;
+                tr.appendChild(td);
+            }
+            body.appendChild(tr);
+        }
+        if (!visible.length) {
+            const tr = document.createElement('tr');
+            const td = document.createElement('td');
+            td.colSpan = 4;
+            td.textContent = 'No matching Thin Film Stacks.';
+            tr.appendChild(td);
+            body.appendChild(tr);
+        }
+    }
+}
+async function load() {
+    el('refresh').disabled = true;
+    el('status').textContent = 'Loading NOMAD samples…';
+    try {
+        const lifecycle = await PdiSampleLifecycle.load(window.NOMAD_API_BASE);
+        rows = lifecycle.samples.filter(e => e.data.m_def === PdiSampleLifecycle.STACK)
+            .map(e => {
+                const id = e.entry_id;
+                const starting = lifecycle.isStartingStack(id);
+                return {
+                    name: e.data.lab_id || e.data.name || id,
+                    runs: lifecycle.growthRunsFor(id),
+                    group: starting ? 'general' : 'grown',
+                    relation: starting ? 'No linked run' : lifecycle.outputs.has(id) ? 'Direct growth output' : 'Growth ancestor',
+                    state: lifecycle.consumed.has(id) ? 'Historical state' : 'Current sample'
+                };
+            }).sort((a, b) => a.name.localeCompare(b.name, undefined, {numeric:true}));
+        render();
+        el('status').textContent = rows.length + ' Thin Film Stack(s) loaded.';
+    } catch (error) {
+        rows = [];
+        render();
+        el('status').textContent = 'Failed to load samples: ' + error.message;
+    } finally {
+        el('refresh').disabled = false;
+    }
+}
+el('refresh').addEventListener('click', load);
+el('search').addEventListener('input', render);
+load();
+</script>
+</body>
+</html>

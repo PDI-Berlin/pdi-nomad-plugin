@@ -3,25 +3,36 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Substrate Processing</title>
+    <title>Sample Processing</title>
     <link rel="stylesheet" href="static/styles.css">
 </head>
 <body>
 <main class="page">
     <div class="title-row">
         <div>
-            <h1>Substrate Processing</h1>
-            <p class="subtitle">Apply one or more recipe-based processes to selected substrates and save them to NOMAD.</p>
+            <h1>Sample Processing</h1>
+            <p class="subtitle">Apply one or more recipe-based processes to selected samples and save them to NOMAD.</p>
         </div>
         <button id="returnButton" class="secondary" type="button" style="display:none;">Back</button>
     </div>
 
     <div class="layout">
         <section class="panel">
-            <h2>Select substrates</h2>
-            <label for="substrateSearch">Substrate ID / search</label>
-            <input id="substrateSearch" type="text" placeholder="e.g. MN2490_4">
+            <h2>Select samples</h2>
             <div class="filters">
+                <div>
+                    <label for="sampleTypeFilter">Sample type</label>
+                    <select id="sampleTypeFilter">
+                        <option value="">All samples</option>
+                        <option value="pdi_nomad_plugin.mbe.materials.SubstrateMbe">Substrate</option>
+                        <option value="pdi_nomad_plugin.mbe.materials.ThinFilmStackMbePDI">Thin Film Stack</option>
+                        <option value="growth_sample">Samples</option>
+                    </select>
+                </div>
+                <div>
+                    <label for="chargeIdFilter">Charge ID</label>
+                    <select id="chargeIdFilter"><option value="">All charge IDs</option></select>
+                </div>
                 <div><label for="materialFilter">Material</label><select id="materialFilter"><option value="">All</option></select></div>
                 <div><label for="sampleSizeFilter">Sample size</label><select id="sampleSizeFilter"><option value="">All</option></select></div>
                 <div><label for="orientationFilter">Orientation</label><select id="orientationFilter"><option value="">All</option></select></div>
@@ -152,6 +163,7 @@
         </section>
     </div>
 </main>
+<script src="static/sample_lifecycle.js"></script>
 <script src="static/app.js"></script>
 </body>
 </html>

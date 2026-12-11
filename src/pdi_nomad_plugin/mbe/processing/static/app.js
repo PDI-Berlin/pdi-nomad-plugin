@@ -77,6 +77,7 @@ async function loadProcessTypes() {
 let substrates = [];
 let recipes = [];
 let treatmentHistoryState = [];
+let treatmentHistoryIndex = new Map();
 let processCounter = 0;
 
 function nomadArchiveReference(uploadId, entryId) {
@@ -165,7 +166,8 @@ function recordProcessingCutHistory(entryId, record) {
 }
 
 function processingCutUnavailable(substrate) {
-    return processingCutParentIds.has(substrate.entryId) ||
+    return sampleLifecycle?.consumed.has(substrate.entryId) ||
+        processingCutParentIds.has(substrate.entryId) ||
         processingCutAttemptedParents.has(substrate.entryId);
 }
 
@@ -174,11 +176,7 @@ function substrateStatus(substrate) {
 
     const processed = substrate.processed === true ||
         processingCutParentIds.has(substrate.entryId) ||
-        treatmentHistoryState.some(function(treatment) {
-            return treatmentReferencesSubstrate(
-                treatment, substrate.entryId
-            );
-        });
+        treatmentHistoryIndex.has(substrate.entryId);
 
     return processed ? 'processed' : 'unprocessed';
 }
@@ -227,11 +225,7 @@ async function loadTreatmentHistoryEntries() {
     const treatments = [];
     for (const [type, definition] of Object.entries(recipeSchemas)) {
         if (!definition.processSchema) continue;
-        const entries = await queryEntries(
-            definition.processSchema,
-            500,
-            ['entry_id', 'upload_id', 'entry_name', 'mainfile', 'data']
-        );
+        const entries = await PdiSampleLifecycle.query(nomadApiBase(), definition.processSchema, PdiSampleLifecycle.treatmentFields, false);
         entries.forEach(function(entry) {
             treatments.push({
                 entryId: entry.entry_id,
@@ -270,31 +264,9 @@ function formatProcessingDateTime(value) {
 
 function treatmentHistoryForSubstrate(substrate) {
     // Follow verified Sample Cut parent links without changing NOMAD archives.
-    const entryIds = new Set([substrate.entryId]);
-    let currentId = substrate.entryId;
-
-    while (true) {
-        // Reconstruct ancestry from saved Sample Cut entries after reload.
-        const verified = processingVerifiedCutChildren.get(currentId);
-        const cutRecords =
-            processingCutHistoryByEntry.get(currentId) || [];
-        const savedCut = cutRecords.find(function(record) {
-            return record.role === 'child' && record.parentId;
-        });
-        const parentId = verified?.parentId || savedCut?.parentId;
-
-        if (!parentId || entryIds.has(parentId)) break;
-        entryIds.add(parentId);
-        currentId = parentId;
-    }
-
-    const rows = treatmentHistoryState.filter(function(treatment) {
-        return [...entryIds].some(function(entryId) {
-            return treatmentReferencesSubstrate(treatment, entryId);
-        });
-    }).map(function(treatment) {
-        return {treatment: treatment};
-    });
+    const rows = PdiSampleLifecycle.treatmentsForSample(
+        treatmentHistoryIndex, sampleLifecycle, substrate.entryId, treatmentDate
+    ).map(treatment => ({treatment}));
 
     rows.sort(function(a, b) {
         return String(treatmentDate(a.treatment))
@@ -344,128 +316,45 @@ function originalSubstrateFields(data) {
     };
 }
 
+let sampleLifecycle;
+
+function extendedChargeId(value) {
+    const tail = String(value || '').trim().split('_').pop().trim();
+    // Same short identifier format as Substrate Intake OCR.
+    return /^[A-Za-z]{1,6}[\s-]*\d{3,8}$/.test(tail)
+        ? tail.replace(/[\s-]+/g, '') : '';
+}
+
+function processingExtendedChargeIds(entry) {
+    const records = [entry, ...[...sampleLifecycle.ancestry(entry.entry_id)]
+        .map(id => sampleLifecycle.byId.get(id)).filter(Boolean)];
+    for (const record of [...records]) {
+        const base = sampleLifecycle.byId.get(PdiSampleLifecycle.refId(record.data.substrate));
+        if (base) records.push(base);
+    }
+    return [...new Set(records.map(record => extendedChargeId(record.data.charge_id))
+        .filter(Boolean))];
+}
+
 async function loadSubstrates() {
-    const schema = 'pdi_nomad_plugin.mbe.materials.SubstrateMbe';
-    const status = document.getElementById('substrateStatus');
-    const indexed = [];
-    const seen = new Set();
-    let cursor = null;
-    let complete = false;
-
-    for (let page = 0; page < 50; page++) {
-        const pagination = {page_size: 200};
-        if (cursor) pagination.page_after_value = cursor;
-
-        const response = await fetch(nomadApiBase() + '/entries/query', {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
-                owner: 'visible',
-                query: {'section_defs.definition_qualified_name': schema},
-                pagination,
-                required: {
-                    include: ['entry_id', 'upload_id', 'entry_name']
-                }
-            })
-        });
-
-        if (!response.ok)
-            throw new Error('Substrate index: HTTP ' + response.status);
-
-        const result = await response.json();
-
-        for (const entry of result.data || []) {
-            if (entry.entry_id && entry.upload_id &&
-                !seen.has(entry.entry_id)) {
-                indexed.push(entry);
-                seen.add(entry.entry_id);
-            }
-        }
-
-        const next = result.pagination?.next_page_after_value;
-        if (!next) {
-            complete = true;
-            break;
-        }
-        if (next === cursor)
-            throw new Error('Substrate pagination did not advance.');
-        cursor = next;
-    }
-
-    if (!complete)
-        throw new Error('Substrate index pagination incomplete.');
-
-    const accepted = [];
-    let position = 0;
-    let finished = 0;
-    let unavailable = 0;
-
-    async function worker() {
-        while (true) {
-            const i = position++;
-            if (i >= indexed.length) return;
-            const entry = indexed[i];
-
-            try {
-                const response = await fetch(
-                    nomadApiBase() + '/entries/' +
-                    encodeURIComponent(entry.entry_id) + '/archive'
-                );
-
-                if (response.status === 401 || response.status === 403)
-                    throw new Error('ACCESS_ERROR HTTP ' + response.status);
-
-                if (!response.ok) {
-                    unavailable++;
-                    continue;
-                }
-
-                const payload = await response.json();
-                const wrapper = payload.data || payload.archive || payload;
-                const archive = wrapper.archive || wrapper;
-                const data = archive.data || archive;
-
-                if (data.m_def !== schema || data.grown === true) continue;
-
-                const fields = originalSubstrateFields(data);
-                accepted.push({
-                    entryId: entry.entry_id,
-                    uploadId: entry.upload_id,
-                    labId: data.lab_id || data.name ||
-                           entry.entry_name || entry.entry_id,
-                    material: fields.material,
-                    formula: fields.formula,
-                    crystalId: fields.crystalId,
-                    chargeId: fields.chargeId,
-                    orientation: fields.orientation,
-                    geometry: data.geometry || null,
-                    processed: data.processed === true,
-                    selected: false
-                });
-            } catch (error) {
-                if (error.message.startsWith('ACCESS_ERROR'))
-                    throw error;
-                unavailable++;
-                console.warn('Substrate unavailable:', entry.entry_id, error);
-            } finally {
-                finished++;
-                if (finished % 20 === 0 || finished === indexed.length)
-                    status.textContent =
-                        'Loading substrates: ' + finished +
-                        '/' + indexed.length;
-            }
-        }
-    }
-
-    await Promise.all(
-        Array.from(
-            {length: Math.min(10, indexed.length)},
-            () => worker()
-        )
-    );
-
-    window.processingUnavailableSubstrates = unavailable;
-
+    sampleLifecycle = await PdiSampleLifecycle.load(nomadApiBase());
+    const accepted = sampleLifecycle.samples.filter(entry =>
+        entry.data.m_def === PdiSampleLifecycle.STACK ||
+        (!entry.data.grown && !(entry.data.tags || []).includes('grown'))
+    ).map(entry => {
+        const data = entry.data;
+        const fields = originalSubstrateFields(sampleLifecycle.rootFields(entry));
+        return {
+            entryId: entry.entry_id, uploadId: entry.upload_id,
+            labId: data.lab_id || data.name || entry.entry_name || entry.entry_id,
+            schema: data.m_def, sampleCategory: sampleLifecycle.sampleCategory(entry), ...fields,
+            extendedChargeIds: processingExtendedChargeIds(entry),
+            geometry: sampleLifecycle.rootFields(entry).geometry,
+            processed: data.processed === true,
+            selected: false
+        };
+    });
+    window.processingUnavailableSubstrates = 0;
     const childLinks = new Map();
     const parentIds = new Set();
 
@@ -475,7 +364,7 @@ async function loadSubstrates() {
     }
 
     try {
-        const cuts = await cutExistingEntries();
+        const cuts = sampleLifecycle.cuts;
         window.processingCutHistoryError = '';
         processingCutHistoryByEntry.clear();
 
@@ -554,7 +443,7 @@ async function loadSubstrates() {
 
             try {
                 const data = await cutReadArchive(childId);
-                if (data.grown === true) continue;
+                if (data.m_def !== PdiSampleLifecycle.STACK && data.grown === true) continue;
 
                 if (!data.lab_id || !data.geometry ||
                     cutReferenceEntryId(
@@ -567,8 +456,10 @@ async function loadSubstrates() {
 
                 accepted.push({
                     entryId: childId,
+                    schema: data.m_def,
                     uploadId: uploadId,
                     labId: data.lab_id,
+                    extendedChargeIds: processingExtendedChargeIds({entry_id: childId, data}),
                     material: fields.material,
                     formula: fields.formula,
                     crystalId: fields.crystalId,
@@ -744,16 +635,22 @@ function substrateSampleSize(geometry) {
     return '';
 }
 
-function filteredSubstrates() {
-    const search = document.getElementById('substrateSearch').value.trim().toLowerCase();
+function matchesExtendedCharge(sample, id) {
+    return !id || (sample.extendedChargeIds || []).some(
+        charge => charge.toLowerCase() === id.toLowerCase()
+    );
+}
+
+function filteredSubstrates(ignoreCharge = false) {
+    const selectedId = document.getElementById('chargeIdFilter').value;
+    const sampleType = document.getElementById('sampleTypeFilter').value;
     const material = document.getElementById('materialFilter').value;
     const sampleSize = document.getElementById('sampleSizeFilter').value;
     const orientation = document.getElementById('orientationFilter').value;
     const status = document.getElementById('statusFilter').value;
     return substrates.filter(function(substrate) {
-        const searchable = [substrate.labId, substrate.material, substrate.formula, substrate.crystalId, substrate.chargeId, substrate.orientation]
-            .filter(Boolean).join(' ').toLowerCase();
-        return (!search || searchable.includes(search)) &&
+        return (!sampleType || substrate.sampleCategory === sampleType) &&
+            (ignoreCharge || matchesExtendedCharge(substrate, selectedId)) &&
             (!material || substrate.material === material) &&
             (!sampleSize || substrateSampleSize(substrate.geometry) === sampleSize) &&
             (!orientation || substrate.orientation === orientation) &&
@@ -761,7 +658,29 @@ function filteredSubstrates() {
     });
 }
 
+function populateChargeIds() {
+    const select = document.getElementById('chargeIdFilter');
+    const unique = new Map();
+    for (const sample of filteredSubstrates(true)) {
+        if (processingCutUnavailable(sample)) continue;
+        for (const id of sample.extendedChargeIds || []) {
+            if (!unique.has(id.toLowerCase())) unique.set(id.toLowerCase(), id);
+        }
+    }
+    const ids = [...unique.values()].sort(
+        (a, b) => a.localeCompare(b, undefined, {numeric: true, sensitivity: 'base'})
+    );
+    const previous = select.value.toLowerCase();
+    if (select.options.length !== ids.length + 1 ||
+        ids.some((id, i) => select.options[i + 1].value !== id)) {
+        select.replaceChildren(new Option('All charge IDs', ''),
+            ...ids.map(id => new Option(id, id)));
+    }
+    select.value = unique.get(previous) || '';
+}
+
 function renderSubstrates() {
+    populateChargeIds();
     const container = document.getElementById('substrateResults');
     const visible = filteredSubstrates();
     container.innerHTML = '';
@@ -783,7 +702,7 @@ function renderSubstrates() {
             checkbox.checked = false;
             substrate.selected = false;
             checkbox.title =
-                'Already cut: parent retained for process history.';
+                'Historical sample: cut or superseded by growth.';
         }
         checkbox.addEventListener('change', function() {
             substrate.selected = checkbox.checked;
@@ -859,7 +778,7 @@ function renderSubstrates() {
     });
 
     document.getElementById('substrateStatus').textContent =
-        visible.length + ' matching substrate' + (visible.length === 1 ? '' : 's') +
+        visible.length + ' matching sample' + (visible.length === 1 ? '' : 's') +
         '; ' + substrates.filter(function(item) { return item.selected; }).length + ' selected.';
 }
 
@@ -1050,7 +969,7 @@ function updateSaveSummary() {
     const selectedCount = substrates.filter(function(item) { return item.selected; }).length;
     const count = document.querySelectorAll('.process-card').length;
     const status = document.getElementById('processStatus');
-    if (status) status.textContent = selectedCount + ' substrate(s) selected; ' + count + ' process(es) configured.';
+    if (status) status.textContent = selectedCount + ' sample(s) selected; ' + count + ' process(es) configured.';
 }
 
 function safePart(value) {
@@ -1179,7 +1098,8 @@ async function updateSubstrateProcessTags(selected, definitions) {
 
     for (const substrate of selected) {
         const original = await cutReadArchive(substrate.entryId);
-        if (original.m_def !== 'pdi_nomad_plugin.mbe.materials.SubstrateMbe' ||
+        if (![PdiSampleLifecycle.SUBSTRATE, PdiSampleLifecycle.STACK].includes(original.m_def) ||
+            (substrate.schema && original.m_def !== substrate.schema) ||
             original.lab_id !== substrate.labId) {
             throw new Error('Substrate identity mismatch: ' + substrate.labId);
         }
@@ -1302,7 +1222,7 @@ async function saveProcesses() {
     try { definitions = processDefinitions(); }
     catch (error) { status.textContent = 'Error: ' + error.message; return; }
     if (!uploadId) { status.textContent = 'Select a target upload first.'; return; }
-    if (!selected.length) { status.textContent = 'Select at least one substrate.'; return; }
+    if (!selected.length) { status.textContent = 'Select at least one sample.'; return; }
     if (!definitions.length) { status.textContent = 'Add at least one process.'; return; }
 
     // Validate every action before writing; never invoke a local PDI normalizer.
@@ -1310,10 +1230,11 @@ async function saveProcesses() {
         definitions.forEach(function(definition, i) {
             processArchiveData(definition, selected, i);
         });
+        const fresh = await PdiSampleLifecycle.load(nomadApiBase());
         for (const substrate of selected) {
-            const latest = await cutReadArchive(substrate.entryId);
-            if (latest.grown === true) {
-                throw new Error('Substrate already grown: ' + substrate.labId);
+            const latest = fresh.byId.get(substrate.entryId);
+            if (!latest || !fresh.available(latest) || processingCutUnavailable(substrate)) {
+                throw new Error('Sample no longer available: ' + substrate.labId);
             }
         }
     } catch (error) {
@@ -1411,14 +1332,16 @@ function selectIncomingSubstrate(entryId) {
         return false;
     }
 
+    if (processingCutUnavailable(selected)) return false;
+    document.getElementById('sampleTypeFilter').value = selected.sampleCategory || '';
     selected.selected = true;
 
-    const searchInput =
-        document.getElementById('substrateSearch');
-
-    if (searchInput) {
-        searchInput.value = selected.labId;
-    }
+    populateChargeIds();
+    const chargeSelect = document.getElementById('chargeIdFilter');
+    const chargeOption = Array.from(chargeSelect.options).find(option =>
+        option.value && matchesExtendedCharge(selected, option.value)
+    );
+    chargeSelect.value = chargeOption?.value || '';
 
     renderSubstrates();
 
@@ -1582,6 +1505,7 @@ function refreshProcessingData(options) {
 
         substrates = freshSubstrates;
         treatmentHistoryState = freshHistory;
+        treatmentHistoryIndex = PdiSampleLifecycle.indexTreatments(freshHistory);
 
         if (catalogs) {
             recipes = freshRecipes;
@@ -1669,8 +1593,9 @@ window.addEventListener('message', function(event) {
 
 
 async function initialise() {
+    document.getElementById('sampleTypeFilter').addEventListener('change', renderSubstrates);
     try {
-        document.getElementById('substrateStatus').textContent = 'Loading substrates...';
+        document.getElementById('substrateStatus').textContent = 'Loading samples...';
 
         // Load uploads independently, even if a catalog request fails.
         await loadUploads();
@@ -1700,6 +1625,7 @@ async function initialise() {
             ? catalogResults[1].value : [];
         treatmentHistoryState = catalogResults[2].status === 'fulfilled'
             ? catalogResults[2].value : [];
+        treatmentHistoryIndex = PdiSampleLifecycle.indexTreatments(treatmentHistoryState);
 
         window.processingCatalogErrors = catalogErrors;
         populateFilter('materialFilter', substrates.map(function(s) { return s.material; }));
@@ -1743,7 +1669,7 @@ async function initialise() {
     }
 }
 
-['substrateSearch'].forEach(function(id) { document.getElementById(id).addEventListener('input', renderSubstrates); });
+document.getElementById('chargeIdFilter').addEventListener('change', renderSubstrates);
 ['materialFilter', 'sampleSizeFilter', 'orientationFilter', 'statusFilter'].forEach(function(id) { document.getElementById(id).addEventListener('change', renderSubstrates); });
 document.getElementById('selectAllButton').addEventListener('click', function() {
     filteredSubstrates().forEach(function(substrate) {
@@ -1797,6 +1723,7 @@ function processingCutPositive(id) {
 
 function processingCutValidate(parentOverride) {
     const parent = parentOverride || processingCutParent;
+    if (parent?.schema === PdiSampleLifecycle.STACK) throw new Error('Thin Film Stack cutting is not yet verified on the NOMAD server.');
     if (!parent || !parent.entryId || !parent.uploadId) {
         throw new Error('Select one valid parent substrate.');
     }
@@ -2442,7 +2369,8 @@ async function processingCutSave() {
 
         // Same timestamp and process parameters for every parent.
         const stamp = new Date().toISOString().replace(/\D/g, '');
-        const existing = await cutExistingEntries();
+        const fresh = await PdiSampleLifecycle.load(nomadApiBase());
+        const existing = fresh.cuts;
         const existingParentIds = new Set(
             existing.map(item =>
                 cutReferenceEntryId(item.data?.parent_sample?.reference)
@@ -2474,15 +2402,16 @@ async function processingCutSave() {
             cutCheckPacking(cut);
 
             const parentData = await cutReadArchive(parent.entryId);
-            if (parentData.grown === true) {
-                throw new Error('Substrate already grown: ' + parent.labId);
+            const current = fresh.byId.get(parent.entryId);
+            if (!current || !fresh.available(current)) {
+                throw new Error('Sample no longer available: ' + parent.labId);
             }
 
             if (parentData.m_def !== SUBSTRATE_SCHEMA ||
                 !parentData.lab_id ||
                 parentData.lab_id !== parent.labId) {
                 throw new Error(
-                    'Invalid individual SubstrateMbe: ' + parent.labId
+                    'Sample Cut currently supports only SubstrateMbe; Thin Film Stack cutting requires server verification: ' + parent.labId
                 );
             }
 

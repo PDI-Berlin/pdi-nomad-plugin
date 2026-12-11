@@ -26,7 +26,7 @@ const apps = {
         url: base + '/dashboards/substrate-intake/'
     },
     processing: {
-        title: 'Substrate Processing',
+        title: 'Sample Processing',
         step: '03',
         accent: '#A774C3',
         accentSoft: '#EDE1F4',
@@ -44,7 +44,7 @@ const apps = {
         step: '05',
         accent: '#8150A1',
         accentSoft: '#E2CEEC',
-        url: 'about:blank'
+        url: base + '/dashboards/pdi-lab/samples'
     },
     library: {
         title: 'Lab Library',
@@ -145,34 +145,7 @@ function ensureFrameLoaded(key) {
     if (frame.dataset.started !== 'true') {
         loadingState.classList.remove('hidden');
         frame.dataset.started = 'true';
-        if (key === 'sample_database') {
-            frame.srcdoc = `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<style>
-* { box-sizing: border-box; }
-html,body { margin:0; min-height:100%; }
-body {
-    display:grid; place-items:center;
-    min-height:100dvh; padding:24px;
-    background:#fbf8fd;
-    font-family:Inter,"Segoe UI",Arial,sans-serif;
-    color:#573068;
-}
-main { text-align:center; }
-h1 { font-size:clamp(24px,3vw,36px); margin:0 0 16px; }
-p {
-    color:#8150a1; font-size:18px;
-    background:#efe3f5; padding:13px 28px;
-    border-radius:14px;
-}
-</style>
-</head>
-<body><main><h1>Sample Database</h1><p>Coming soon</p></main></body>
-</html>`;
-        } else if (key === 'inventory') {
+        if (key === 'inventory') {
             frame.srcdoc = window.PDI_LAB_INVENTORY_SRCDOC;
         } else {
             frame.src = applicationUrl(key);

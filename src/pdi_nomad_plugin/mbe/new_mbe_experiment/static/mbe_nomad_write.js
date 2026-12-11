@@ -351,6 +351,51 @@
             );
         }
 
+        async function ensureGrowthParent(entryId, input, parent) {
+            if (archiveType(parent) !== STACK) return;
+            const sameRef = (link, identity) => {
+                const actual = refIdentity(link);
+                return actual && identity && actual.uploadId === identity.uploadId &&
+                    actual.entryId === identity.entryId;
+            };
+            const checkInherited = stack => {
+                const expected = parent.data.layers || [];
+                const actual = stack.data.layers || [];
+                if (!expected.every((layer, i) => sameRef(actual[i], refIdentity(layer)))) {
+                    throw new Error('Inherited layer references differ; manual review required.');
+                }
+            };
+            const before = await waitForArchive(entryId, STACK);
+            checkInherited(before);
+            if (before.data.parent_sample?.reference) {
+                if (!sameRef(before.data.parent_sample, input))
+                    throw new Error('Existing growth parent differs; manual review required.');
+                return;
+            }
+            const response = await fetcher(apiBase + '/entries/' + encodeURIComponent(entryId) + '/edit', {
+                method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({changes: [{
+                    path: 'data/parent_sample', action: 'upsert',
+                    new_value: {
+                        name: parent.data.lab_id || parent.data.name,
+                        reference: ref(input.uploadId, input.entryId)
+                    }
+                }]})
+            });
+            if (!response.ok) await responseError(response, 'Growth parent edit failed');
+            for (let attempt = 0; attempt < 25; attempt++) {
+                const after = await waitForArchive(entryId, STACK);
+                if (sameRef(after.data.parent_sample, input)) {
+                    checkInherited(after);
+                    return;
+                }
+                if (after.data.parent_sample?.reference)
+                    throw new Error('Unexpected growth parent; manual review required.');
+                await wait(1000);
+            }
+            throw new Error('Growth parent reference could not be verified');
+        }
+
         async function addExtraLayers(uploadId, experimentEntryId, plans) {
             if (!plans || !plans.length) throw new Error('Layer plan missing');
             const model = typeof window !== 'undefined' ? window.NomadMbeDrafts : require('./mbe_drafts.js');
@@ -382,12 +427,29 @@
                         'Stack substrate reference missing: '+plan.stack_id
                     );
                 }
-                const substrate=await getArchive(substrateRef.entryId);
-                if (!substrate.data.geometry) {
+                const holderIdentity = refIdentity(experiment.data.substrate_holder);
+                if (!holderIdentity) throw new Error('Experiment holder reference missing');
+                const holder = await getArchive(holderIdentity.entryId);
+                const position = (holder.data.positions || []).find(p =>
+                    plan.stack_id === experiment.data.lab_id + '_' + p.name);
+                const input = refIdentity(position?.substrate);
+                if (!input) throw new Error('Growth input missing: ' + plan.stack_id);
+                const substrate = await getArchive(input.entryId);
+                let geometry = substrate.data.geometry;
+                if (!geometry && archiveType(substrate) === STACK) {
+                    // Legacy grown stacks often have no stored geometry, so use
+                    // the verified physical parent chain, never the original wafer blindly.
+                    const lifecycle = await window.PdiSampleLifecycle.load(apiBase);
+                    const entry = lifecycle.byId.get(input.entryId);
+                    geometry = entry && lifecycle.rootFields(entry).geometry;
+                }
+                if (!geometry) {
                     throw new Error(
                         'Substrate has no geometry: '+plan.stack_id
                     );
                 }
+
+                await ensureGrowthParent(found.identity.entryId, input, substrate);
 
                 const firstRef=refIdentity(mandatory);
                 const first=model.filmData(
@@ -396,7 +458,7 @@
                         name:plan.mandatory_layer_1,
                         lab_id:plan.mandatory_layer_1
                     },
-                    substrate.data.geometry,
+                    geometry,
                     plan.mandatory_layer_1_properties
                 );
                 await fillFilm(firstRef.entryId,first,model);
@@ -405,7 +467,7 @@
                 for (const extra of plan.extra_layer_archives) {
                     const name = extra.thin_film.lab_id;
                     const filename = extra.filename.replace(/\.archive\.yaml$/, '.archive.json');
-                    const film=model.filmData(extra.thin_film,substrate.data.geometry,extra.nominal_properties_local_only);
+                    const film=model.filmData(extra.thin_film,geometry,extra.nominal_properties_local_only);
                     const entryId = await entryIdForFile(uploadId, filename);
                     const existing = await getArchive(entryId, true);
                     if (existing) {
@@ -424,7 +486,7 @@
             }
             return results;
         }
-        return {getArchive, writeNewArchive, createFilled, createExperiment, addExtraLayers, editStack};
+        return {getArchive, writeNewArchive, createFilled, createExperiment, addExtraLayers, editStack, ensureGrowthParent};
     }
     return {createClient, ref, refIdentity};
 });

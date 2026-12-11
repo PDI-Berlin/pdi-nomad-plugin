@@ -39,8 +39,8 @@
             encodeURIComponent(uploadId);
         const fetchImpl = options.fetchImpl || window.fetch.bind(window);
         const sleep = options.sleep || pause;
-        const attempts = options.attempts || 45;
-        const waitMs = options.waitMs === undefined ? 2000 : options.waitMs;
+        const attempts = options.attempts || 180;
+        const waitMs = options.waitMs === undefined ? 5000 : options.waitMs;
         const statusElement = options.statusElement;
 
         if (!Array.isArray(filenames) || !filenames.length ||
