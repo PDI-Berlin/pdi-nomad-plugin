@@ -46,9 +46,16 @@ td a{color:#653c8a;text-decoration:none}
 <div class="top">
  <div><h1>Inventory Overview</h1>
  <div class="muted">Available substrates · PDI Lab</div></div>
+ <div>
+ <button id="batchAudit" type="button">Check batch references</button>
  <button id="refresh" type="button">↻ Refresh NOMAD</button>
+ </div>
 </div>
 <p id="status" role="status">Loading NOMAD inventory…</p>
+<progress id="inventoryProgress"
+ aria-label="Substrate loading progress"
+ style="width:min(440px,100%);height:12px"
+ hidden></progress>
 <p id="error" role="alert"></p>
 <section class="summary" id="sizeSummary">
  <div class="tile"><div class="muted">Total substrates</div><strong id="total">—</strong></div>
@@ -72,6 +79,17 @@ td a{color:#653c8a;text-decoration:none}
 <tbody id="recentRows"><tr><td colspan="4">Loading…</td></tr></tbody>
 </table>
 </div>
+<dialog id="batchAuditDialog"
+ style="width:min(920px,94vw);max-height:85vh;border:1px solid #d8cce1;border-radius:12px;padding:20px">
+ <div class="top">
+  <h2 style="margin:0">Batch reference audit</h2>
+  <button id="closeBatchAudit" type="button">Close</button>
+ </div>
+ <p id="batchAuditStatus" role="status"></p>
+ <label for="batchAuditSelect">Substrate batch</label>
+ <select id="batchAuditSelect" style="width:100%" disabled></select>
+ <div id="batchAuditDetails"></div>
+</dialog>
 <script src="static/sample_lifecycle.js"></script>
 <script src="static/inventory.js"></script>
 </body>

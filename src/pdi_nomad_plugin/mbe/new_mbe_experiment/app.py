@@ -1,3 +1,4 @@
+from importlib import import_module
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -81,3 +82,20 @@ async def sample_lifecycle_javascript():
         BASE_DIR.parent / 'pdi_lab' / 'static' / 'sample_lifecycle.js',
         media_type='application/javascript',
     )
+
+
+@app.get('/api/holder-lifecycle/capabilities')
+def holder_lifecycle_capabilities():
+    processes = import_module('pdi_nomad_plugin.mbe.processes')
+    fill = getattr(processes, 'FillSubstrateHolderPDI', None)
+    empty = getattr(processes, 'EmptySubstrateHolderPDI', None)
+
+    available = (
+        fill is not None
+        and empty is not None
+        and 'filled_substrate_holder' in empty.m_def.all_sub_sections
+        and 'empty_substrate_holder' in empty.m_def.all_sub_sections
+        and 'datetime' in empty.m_def.all_quantities
+    )
+
+    return {'empty_event': available}

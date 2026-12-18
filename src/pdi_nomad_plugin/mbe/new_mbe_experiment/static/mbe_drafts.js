@@ -256,7 +256,8 @@
         // Never copy substrate height into the thin film.
         g.height = +layer.thicknessNm * 1e-9;
 
-        const formula = checkFormula(layer.composition);
+        const rawFormula = String(layer.composition || '').trim();
+        const formula = rawFormula ? checkFormula(rawFormula) : null;
         const description = [];
         const dopant = String(layer.dopant||'').trim();
         const value = String(layer.dopantValue??'').trim();
@@ -291,13 +292,41 @@
             m_def: base.m_def,
             name: base.name,
             lab_id: base.lab_id,
-            geometry: g,
-            components: [{
+            geometry: g
+        };
+
+        if (formula) {
+            data.components = [{
                 m_def:
                     'nomad.datamodel.metainfo.basesections.v1.PureSubstanceComponent',
                 pure_substance: {molecular_formula:formula}
-            }]
-        };
+            }];
+        }
+
+        // Structured nominal doping in the original PDI schema.
+        // NOMAD doping_level uses m^-3.
+        if (dopant) {
+            const item = {element: dopant};
+
+            if (value && unit === 'cm^-3') {
+                const concentration = Number(value) * 1e6;
+                if (!Number.isFinite(concentration)) {
+                    throw new Error('Dopant concentration overflow.');
+                }
+                item.doping_level = concentration;
+            }
+
+            if (value && unit === 'at.%') {
+                if (Number(value) > 100) {
+                    throw new Error('Atomic percentage exceeds 100.');
+                }
+                item.atomic_fraction = Number(value) / 100;
+            }
+
+            // mol.% remains descriptive because its reference
+            // basis is not necessarily the total atomic population.
+            data.dopants = [item];
+        }
 
         if (description.length) {
             data.description = description.join('\n');

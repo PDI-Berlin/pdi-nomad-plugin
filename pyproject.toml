@@ -173,6 +173,8 @@ pdi_lab = "pdi_nomad_plugin.mbe.pdi_lab:pdi_lab"
 "pdi_nomad_plugin.mbe.pdi_lab" = [
     "templates/*.html",
     "static/*",
+    "static/h5web_lr/*",
+    "static/h5web_lr/assets/*",
 ]
 
 [tool.setuptools_scm]

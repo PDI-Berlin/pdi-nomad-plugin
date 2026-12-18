@@ -6,16 +6,49 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from nomad.config import config
+from nomad.utils import hash as nomad_hash
 from starlette.concurrency import run_in_threadpool
 
+from pdi_nomad_plugin.mbe.growth_run_reservation import (
+    create_growth_run_router,
+)
+from pdi_nomad_plugin.mbe.holder_loadout_update import (
+    create_holder_update_router,
+)
+from pdi_nomad_plugin.mbe.pdi_lab.eln_persistence import (
+    create_eln_persistence_router,
+)
+
+from .growth_hdf5_catalog import router as growth_hdf5_router
+
 NOMAD_GUI_V2_MAJOR = 2
+
 
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATE_DIR = BASE_DIR / 'templates'
 STATIC_DIR = BASE_DIR / 'static'
 
+
 app = FastAPI()
+app.include_router(growth_hdf5_router)
+
+_h5web_dir = STATIC_DIR / 'h5web_lr'
+
+if _h5web_dir.is_dir():
+    app.mount(
+        '/static/h5web_lr',
+        StaticFiles(directory=_h5web_dir),
+        name='pdi-h5web-lr',
+    )
+app.include_router(create_holder_update_router())
+
+
+app.include_router(create_eln_persistence_router())
+
+
+app.include_router(create_growth_run_router())
 
 
 def dashboard_config_script():
@@ -98,8 +131,117 @@ async def samples():
     injection = dashboard_config_script()
     return dashboard_html(
         html.replace('</head>', injection + '</head>', 1),
-        ('sample_lifecycle.js', 'sample_details.js'),
+        ('sample_lifecycle.js', 'hdf5_channels.js', 'sample_details.js'),
     )
+
+
+@app.get('/eln', response_class=HTMLResponse)
+async def eln():
+    html = (TEMPLATE_DIR / 'eln.html').read_text(encoding='utf-8')
+    return dashboard_html(
+        html.replace('</head>', dashboard_config_script() + '</head>', 1),
+        (
+            'sample_lifecycle.js',
+            'eln_model.js',
+            'eln_nomad.js',
+            'eln_finalize.js',
+            'eln_orchestrator.js',
+            'eln_native_client.js',
+            'eln_ui.js',
+        ),
+    )
+
+
+@app.get('/api/entry-id')
+async def calculate_entry_id(
+    upload_id: str,
+    filename: str,
+):
+    return {
+        'entry_id': nomad_hash(
+            upload_id,
+            filename,
+        )
+    }
+
+
+@app.get('/static/eln.css')
+async def eln_styles():
+    return FileResponse(
+        STATIC_DIR / 'eln.css',
+        media_type='text/css',
+        headers={'Cache-Control': 'no-store'},
+    )
+
+
+@app.get('/static/mbe_drafts.js')
+async def eln_native_drafts_javascript():
+    return FileResponse(
+        BASE_DIR.parent / 'new_mbe_experiment' / 'static' / 'mbe_drafts.js',
+        media_type='application/javascript',
+        headers={'Cache-Control': 'no-store'},
+    )
+
+
+@app.get('/static/mbe_nomad_write.js')
+async def eln_native_writer_javascript():
+    return FileResponse(
+        BASE_DIR.parent / 'new_mbe_experiment' / 'static' / 'mbe_nomad_write.js',
+        media_type='application/javascript',
+        headers={'Cache-Control': 'no-store'},
+    )
+
+
+@app.get('/static/mbe_lifecycle_write.js')
+async def eln_native_lifecycle_javascript():
+    return FileResponse(
+        BASE_DIR.parent / 'new_mbe_experiment' / 'static' / 'mbe_lifecycle_write.js',
+        media_type='application/javascript',
+        headers={'Cache-Control': 'no-store'},
+    )
+
+
+@app.get('/static/eln_native_client.js')
+async def eln_native_client_javascript():
+    return FileResponse(
+        STATIC_DIR / 'eln_native_client.js',
+        media_type='application/javascript',
+    )
+
+
+@app.get('/static/eln_orchestrator.js')
+async def eln_orchestrator_javascript():
+    return FileResponse(
+        STATIC_DIR / 'eln_orchestrator.js',
+        media_type='application/javascript',
+    )
+
+
+@app.get('/static/eln_finalize.js')
+async def eln_finalize_javascript():
+    return FileResponse(
+        STATIC_DIR / 'eln_finalize.js',
+        media_type='application/javascript',
+    )
+
+
+@app.get('/static/eln_model.js')
+async def eln_model_javascript():
+    return FileResponse(
+        STATIC_DIR / 'eln_model.js', media_type='application/javascript'
+    )
+
+
+@app.get('/static/eln_nomad.js')
+async def eln_nomad_javascript():
+    return FileResponse(
+        STATIC_DIR / 'eln_nomad.js', media_type='application/javascript'
+    )
+
+
+@app.get('/static/eln_ui.js')
+async def eln_ui_javascript():
+    return FileResponse(STATIC_DIR / 'eln_ui.js', media_type='application/javascript')
 
 
 @app.get('/static/pdi-lab-logo-420.png')
@@ -134,6 +276,14 @@ async def javascript():
 async def sample_lifecycle_javascript():
     return FileResponse(
         BASE_DIR.parent / 'pdi_lab' / 'static' / 'sample_lifecycle.js',
+        media_type='application/javascript',
+    )
+
+
+@app.get('/static/hdf5_channels.js')
+async def hdf5_channels_javascript():
+    return FileResponse(
+        STATIC_DIR / 'hdf5_channels.js',
         media_type='application/javascript',
     )
 
@@ -182,3 +332,12 @@ async def afm_preview(request: Request):
         except Exception as exc:
             raise HTTPException(422, 'Gwyddion could not read this FLT') from exc
     return JSONResponse(preview, headers={'Cache-Control': 'no-store'})
+
+
+@app.get('/static/pdi_write_feedback.js')
+async def shared_write_feedback():
+    return FileResponse(
+        Path(__file__).parent / 'static' / 'pdi_write_feedback.js',
+        media_type='application/javascript',
+        headers={'Cache-Control': 'no-store'},
+    )

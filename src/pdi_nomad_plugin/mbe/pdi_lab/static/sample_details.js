@@ -5,7 +5,7 @@
     if (root) root.PdiSampleDetails = api;
 })(typeof window !== 'undefined' ? window : null, function(root) {
     'use strict';
-    const METHODS = ['Overview','Layer structure','Process history','Growth','RHEED','Reflectometry','AFM','XRD','Hall','XPS','Light microscopy'];
+    const METHODS = ['Overview','Layer structure','Process history','MBE Experiment','Growth','RHEED','Reflectometry','AFM','XRD','Hall','XPS','Light microscopy'];
     const labels = {sample_cut:'Cutting',cleaning:'Cleaning',annealing:'Annealing',backside_coating:'Back coating'};
     const processTypes = {
         cleaning:'nomad_material_processing.general.Cleaning',
@@ -57,6 +57,23 @@
             ? rounded.toExponential() : String(rounded);
     };
     const finite = n => typeof n === 'number' && Number.isFinite(n);
+
+    const formatDopingNumber=n=>
+        formatNumber(n).replace(/e\+?/i,'E');
+
+    function formatNominalDoping(value){
+        if(!value)return value;
+
+        return value.replace(
+            /^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?=\s|$)/,
+            (text)=>{
+                const n=Number(text);
+                return Number.isFinite(n)
+                    ?formatDopingNumber(n):text;
+            }
+        );
+    }
+
     function layerSummary(link, entry) {
         const name = entry ? nameOf(entry) : link.name || link.lab_id || refId(link) || 'Layer';
         if (!entry || !entry.data?.m_def) return {name,missing:true};
@@ -70,10 +87,12 @@
         const description = String(d.description || '');
         const nominalElement = description.match(/^Nominal dopant:[ \t]*(.+)$/mi)?.[1]?.trim();
         const nominalValue = description.match(/^Nominal doping value:[ \t]*(.+)$/mi)?.[1]?.trim();
-        const nominal = [nominalElement,nominalValue].filter(Boolean).join(' · ');
+        const nominal = [
+            nominalElement,formatNominalDoping(nominalValue)
+        ].filter(Boolean).join(' · ');
         const stored = (d.dopants || []).map(dopant=>{
             const values = [];
-            if (finite(dopant.doping_level)) values.push(formatNumber(dopant.doping_level/1e6)+' cm⁻³');
+            if (finite(dopant.doping_level)) values.push(formatDopingNumber(dopant.doping_level/1e6)+' cm⁻³');
             if (finite(dopant.atomic_fraction)) values.push(formatNumber(dopant.atomic_fraction*100)+' at.%');
             if (finite(dopant.mass_fraction)) values.push(formatNumber(dopant.mass_fraction*100)+' wt.%');
             return [dopant.element,...values].filter(Boolean).join(' · ');
@@ -629,7 +648,7 @@
             height:185,margin:{l:30,r:20,t:12,b:55},showlegend:false,
             xaxis:{type:'date',title:utc.label,range:[new Date(utc.lo).toISOString().slice(0,-1),new Date(utc.hi).toISOString().slice(0,-1)]},
             yaxis:{visible:false,range:[0,1],fixedrange:true}
-        },{responsive:true,displaylogo:false});
+        },{responsive:true,displaylogo:false,scrollZoom:false});
         graph.on('plotly_click',clicked);
         thumbnailRail(graph,utc);
         // Keep a keyboard-accessible event list without forcing image downloads.
@@ -843,11 +862,219 @@
             return [...groups].sort(([a],[b])=>a.localeCompare(b,undefined,{numeric:true}))
                 .map(([run,experimentIds])=>({run,experimentIds}));
         });
-        const runSamples=run=>memo(cache,'run:'+run,async()=>{
+
+        const readFilterExperiments=reader({
+            m_def:'*',lab_id:'*',datetime:'*',
+            description:'*',samples:'*'
+        });
+        const readFilterStacks=reader({
+            m_def:'*',layers:'*'
+        });
+        const readFilterFilms=reader({
+            m_def:'*',
+            components:{
+                name:'*',
+                pure_substance:{name:'*',molecular_formula:'*'}
+            }
+        });
+
+        const normalizeMaterial=value=>String(value||'')
+            .trim().replace(/\s+/g,'')
+            .replace(/[₀-₉]/g,c=>'₀₁₂₃₄₅₆₇₈₉'.indexOf(c));
+
+        async function readBatches(read,ids){
+            const result=[];
+            ids=uniqueIds(ids);
+            for(let i=0;i<ids.length;i+=300) {
+                const batches=[];
+                for(let j=i;j<Math.min(i+300,ids.length);j+=100)
+                    batches.push(read(ids.slice(j,j+100)));
+
+                const rows=await Promise.all(batches);
+                result.push(...rows.flat());
+            }
+            return result;
+        }
+
+
+        const selection=(value,normalize)=>uniqueIds(
+            (Array.isArray(value)?value:[value]).map(normalize)
+        );
+
+        const growerNames=d=>(
+            String(d.description||'').match(
+                /^Grower:[ \t]*([^\r\n]+)/mi
+            )?.[1]||''
+        ).split(';').map(v=>v.trim()).filter(Boolean);
+
+        const matches=(available,selected,mode)=>
+            !selected.length||(mode==='and'
+                ?selected.every(v=>available.has(v))
+                :selected.some(v=>available.has(v)));
+
+        async function stackMaterials(experiments){
+            const stacks=await readBatches(
+                readFilterStacks,
+                experiments.flatMap(e=>idsOf(e.data.samples))
+            );
+
+            const films=await readBatches(
+                readFilterFilms,
+                stacks.flatMap(e=>idsOf(e.data.layers))
+            );
+
+            const materialsByFilm=new Map(films.map(e=>[
+                e.entry_id,
+                (e.data.components||[]).map(c=>
+                    normalizeMaterial(
+                        c.pure_substance?.molecular_formula||
+                        c.pure_substance?.name||c.name
+                    )
+                ).filter(Boolean)
+            ]));
+
+            return new Map(stacks.map(e=>[
+                e.entry_id,
+                new Set(idsOf(e.data.layers).flatMap(
+                    id=>materialsByFilm.get(id)||[]
+                ))
+            ]));
+        }
+
+        const filterExperiments=async groups=>readBatches(
+            readFilterExperiments,
+            groups.flatMap(g=>g.experimentIds)
+        );
+
+        const filterGrowerOptions=()=>memo(
+            cache,'filter-growers',async()=>{
+                const experiments=await filterExperiments(
+                    await runs()
+                );
+
+                const growers=new Map();
+
+                for(const e of experiments)
+                    for(const name of growerNames(e.data))
+                        growers.set(name.toLowerCase(),name);
+
+                return {
+                    growers:[...growers.values()].sort(
+                        (a,b)=>a.localeCompare(b)
+                    )
+                };
+            }
+        );
+
+        const filterMaterialOptions=()=>memo(
+            cache,'filter-materials',async()=>{
+                const experiments=await filterExperiments(
+                    await runs()
+                );
+
+                const materials=await stackMaterials(experiments);
+
+                return {
+                    materials:uniqueIds(
+                        [...materials.values()].flatMap(
+                            v=>[...v]
+                        )
+                    ).sort((a,b)=>a.localeCompare(b))
+                };
+            }
+        );
+
+        const filterOptions=async(kind)=>{
+            if(kind==='grower')
+                return filterGrowerOptions();
+
+            if(kind==='material')
+                return filterMaterialOptions();
+
+            // Preserve the original combined interface.
+            const [materials,growers]=await Promise.all([
+                filterMaterialOptions(),
+                filterGrowerOptions()
+            ]);
+
+            return {...materials,...growers};
+        };
+
+        async function filterRuns(filters={}){
+            const groups=await runs();
+            const materials=selection(
+                filters.materials??filters.material,
+                normalizeMaterial
+            );
+            const growers=selection(
+                filters.growers??filters.grower,
+                v=>String(v||'').trim().toLowerCase()
+            );
+            const from=filters.from||'',to=filters.to||'';
+
+            if(from&&to&&from>to)
+                throw Error('Start date must not follow end date');
+
+            if(!materials.length&&!growers.length&&!from&&!to)
+                return groups;
+
+            const experiments=await filterExperiments(groups);
+
+            const candidates=experiments.filter(e=>{
+                const d=e.data;
+                const authors=new Set(
+                    growerNames(d).map(v=>v.toLowerCase())
+                );
+                const date=(
+                    String(d.description||'').match(
+                        /^ELN experiment date:[ \t]*(\d{4}-\d{2}-\d{2})/mi
+                    )?.[1]||String(d.datetime||'').slice(0,10)
+                );
+
+                if(!matches(authors,growers,filters.growerMode))
+                    return false;
+                if((from||to)&&!/^\d{4}-\d{2}-\d{2}$/.test(date))
+                    return false;
+                if(from&&date<from)return false;
+                if(to&&date>to)return false;
+                return true;
+            });
+
+            const byStack=materials.length
+                ?await stackMaterials(candidates):null;
+
+            const matched=new Map(candidates.map(e=>[
+                e.entry_id,
+                idsOf(e.data.samples).filter(id=>
+                    !byStack||matches(
+                        byStack.get(id)||new Set(),
+                        materials,filters.materialMode
+                    )
+                )
+            ]));
+
+            return groups.flatMap(g=>{
+                const outputIds=uniqueIds(
+                    g.experimentIds.flatMap(id=>matched.get(id)||[])
+                );
+                return outputIds.length?[{
+                    ...g,outputIds,
+                    experimentIds:g.experimentIds.filter(
+                        id=>matched.get(id)?.length
+                    )
+                }]:[];
+            });
+        }
+
+        const runSamples=(run,outputIds=null)=>memo(
+            cache,'run:'+run+':'+JSON.stringify(outputIds),async()=>{
+
             const group=(await runs()).find(g=>g.run===run);
             if(!group)return [];
             const experiments=await readExperiments(group.experimentIds);
-            const direct=new Set(experiments.flatMap(e=>idsOf(e.data.samples)));
+            const direct=new Set(
+                outputIds??experiments.flatMap(e=>idsOf(e.data.samples))
+            );
             const known=new Map(), seen=new Set(), pending=[...direct];
             // Find cut/parent descendants of this run, stopping at subsequent direct growth outputs.
             while(pending.length) {
@@ -912,7 +1139,7 @@
                 cuts:[...cuts.values()],detailsLoaded:true,
                 ...api.build([...samples.values()],[...experiments.values()],[...holders.values()],[...cuts.values()])};
         });
-        return {runs,runSamples,sampleLife,
+        return {runs,filterOptions,filterRuns,runSamples,sampleLife,
             panel:(key,load)=>memo(panels,key,load,48),
             dataset:(key,load)=>memo(datasets,key,load,12)};
     }
@@ -5066,6 +5293,154 @@
         await activate(first?first[0]:'vdp');
     }
 
+    function nativeLRSpec(e,measurement){
+        const intensity=measurement?.laser_reflectance_intensity;
+
+        if(!intensity?.value&&!intensity?.time)return null;
+
+        function parse(ref){
+            if(typeof ref!=='string'){
+                throw Error('Missing native HDF5 reference');
+            }
+
+            const m=ref.match(
+                /^\/uploads\/([-_A-Za-z0-9]+)\/raw\/(.+)#(\/.+)$/
+            );
+
+            if(!m){
+                throw Error('Unsupported native HDF5 reference');
+            }
+
+            const [,uploadId,file,path]=m;
+
+            if(
+                uploadId!==e.upload_id||
+                file.includes('\\')||
+                file.split('/').includes('..')||
+                path.split('/').includes('..')
+            ){
+                throw Error('Invalid HDF5 reference identity');
+            }
+
+            return {uploadId,file,path};
+        }
+
+        const value=parse(intensity.value);
+        const time=parse(intensity.time);
+
+        if(
+            value.uploadId!==time.uploadId||
+            value.file!==time.file||
+            !value.path.endsWith('/value')
+        ){
+            throw Error('Inconsistent LR HDF5 references');
+        }
+
+        const group=value.path.slice(0,-'/value'.length);
+
+        if(!group||time.path!==group+'/time'){
+            throw Error('Inconsistent LR time axis');
+        }
+
+        return {
+            uploadId:value.uploadId,
+            file:value.file,
+            path:group
+        };
+    }
+
+    function showNativeLR(base,e,inline,card,node){
+        const records=inline?
+            (e.data.steps||[]).flatMap(
+                step=>step.in_situ_characterization
+                    ?.laser_reflectance||[]
+            ):[e.data];
+
+        let count=0;
+        let failed=false;
+
+        for(const measurement of records){
+            try{
+                const spec=nativeLRSpec(e,measurement);
+
+                if(!spec)continue;
+
+                const api=new URL(base,root.location.href);
+
+                if(
+                    api.origin!==root.location.origin||
+                    !/\/api\/v1\/?$/.test(api.pathname)
+                ){
+                    throw Error('Invalid NOMAD API base');
+                }
+
+                const endpoint=api.pathname.replace(
+                    /\/api\/v1\/?$/,
+                    '/h5grove'
+                );
+
+                const url=new URL(
+                    'static/h5web_lr/index.html',
+                    root.document.baseURI
+                );
+
+                url.searchParams.set(
+                    'upload_id',spec.uploadId
+                );
+
+                url.searchParams.set('file',spec.file);
+                url.searchParams.set('path',spec.path);
+                url.searchParams.set('api',endpoint);
+
+                const labels=['Laser reflectometry'];
+
+                if(Number.isFinite(measurement.wavelength)){
+                    labels.push(
+                        Number(
+                            (measurement.wavelength*1e9).toPrecision(8)
+                        )+' nm'
+                    );
+                }
+
+                if(Number.isFinite(measurement.incidence_angle)){
+                    labels.push(
+                        measurement.incidence_angle+'°'
+                    );
+                }
+
+                card.append(node('p',labels.join(' · ')));
+
+                const frame=node('iframe');
+
+                frame.title=labels.join(' · ');
+                frame.src=url.href;
+                frame.loading='lazy';
+
+                frame.style.width='100%';
+                frame.style.height='520px';
+                frame.style.border='0';
+
+                card.append(frame);
+                count++;
+
+            }catch(error){
+                failed=true;
+
+                card.append(node(
+                    'p',
+                    'Laser reflectometry unavailable: '+
+                    error.message
+                ));
+            }
+        }
+
+        if(!count&&!failed){
+            card.append(node(
+                'p','No laser reflectometry data available.'
+            ));
+        }
+    }
+
     async function epicRawFigures(base,e,method){
         const path=e.data.data_file;
         if(!path||!rawImageUrl(base,e,path))return [];
@@ -5111,26 +5486,6 @@
             };
         }
 
-        if(method==='Reflectometry'){
-            const d=parse(await read('LR.txt'));
-            if(!d.x.length)throw Error('No valid LR data');
-            let label='Laser reflectometry';
-            try{
-                const meta=await read('LR_meta.txt');
-                const settings=[...new Set(meta.split(/\r?\n/)
-                    .filter(l=>/^\d{2}\/\d{2}\/\d{4}/.test(l))
-                    .map(l=>l.split(',').slice(1,3).join(',')))];
-                if(settings.length===1){
-                    const [w,a]=settings[0].split(',');
-                    if(w&&a)label+=' · '+w+' nm · '+a+'°';
-                }else if(settings.length>1){
-                    label+=' · changing laser settings';
-                }
-            }catch(_){}
-            return [figure(label,[{
-                ...d,type:'scattergl',mode:'lines',name:'LR'
-            }],'LR intensity (instrument units)')];
-        }
 
         const url=base.replace(/\/$/,'')+'/uploads/'+
             encodeURIComponent(e.upload_id)+'/rawdir/'+
@@ -5261,7 +5616,7 @@
         const urlFor=e=>root.PdiSampleLifecycle.entryUrl(base,e.upload_id,e.entry_id,root.NOMAD_GUI_VERSION);
         const linkFor=e=>{if(!e.upload_id||!e.entry_id)return node('span','Entry link unavailable');const a=node('a','Open NOMAD entry ↗');a.href=urlFor(e);a.target='_blank';a.rel='noopener';return a;};
         const scoped=()=>catalog.links.filter(x=>scope.value==='all'||(scope.value==='current'?x.stageIds.includes(id):catalog.stages.some(s=>x.stageIds.includes(s.id)&&s.scope==='Original substrate')));
-        const summary=method=>['Overview','Layer structure','Process history'].includes(method);
+        const summary=method=>['Overview','Layer structure','Process history','MBE Experiment'].includes(method);
         async function plotLibrary() {
             if(root.Plotly) return root.Plotly;
             if(!root.pdiPlotlyPromise) root.pdiPlotlyPromise=new Promise((resolve,reject)=>{
@@ -5354,7 +5709,7 @@
                     const map=xrd&&!!rsmKind(f);
                     const target=node('div',null,'dossier-plot'+(map?' dossier-map-plot':''));cell.append(target);
                     const plotly=await plotLibrary();
-                    if(target.isConnected) await plotly.newPlot(target,map?compactMapTraces(f.figure.data):f.figure.data,map?compactMapLayout(f.figure.layout):xrd?xrdLayout(f.figure.layout):f.figure.layout||{}, {responsive:true,displaylogo:false});
+                    if(target.isConnected) await plotly.newPlot(target,map?compactMapTraces(f.figure.data):f.figure.data,map?compactMapLayout(f.figure.layout):xrd?xrdLayout(f.figure.layout):f.figure.layout||{}, {responsive:true,displaylogo:false,scrollZoom:false});
                 }
             }
         }
@@ -5378,7 +5733,7 @@
                     const plot=afmPlot(preview), target=node('div',null,'dossier-plot dossier-map-plot');
                     card.append(target);
                     const plotly=await plotLibrary();
-                    if(target.isConnected)await plotly.newPlot(target,plot.data,plot.layout,{responsive:true,displaylogo:false});
+                    if(target.isConnected)await plotly.newPlot(target,plot.data,plot.layout,{responsive:true,displaylogo:false,scrollZoom:false});
                 }catch(error){status.textContent='Could not display FLT: '+error.message;}
             }
             if(!file) {
@@ -5404,6 +5759,66 @@
                 else panel.append(node('p','No layer references available.'));
                 return;
             }
+            if(method==='MBE Experiment') {
+                const stageIds=new Set(catalog.stages.map(s=>s.id));
+                const experiments=new Map();
+
+                for(const exp of life.experiments||[]){
+                    if(!exp.entry_id)continue;
+                    const outputs=(exp.data?.samples||[]).map(refId);
+                    if(!outputs.some(id=>stageIds.has(id)))continue;
+                    experiments.set(exp.entry_id,exp);
+                }
+
+                const entries=[...experiments.values()].sort((a,b)=>
+                    String(dateOf(b.data)||'').localeCompare(
+                        String(dateOf(a.data)||'')
+                    )
+                );
+
+                if(!entries.length){
+                    panel.append(node('p','No linked MBE experiment found.'));
+                    return;
+                }
+
+                panel.append(node('p',
+                    'Read-only MBE documentation across the sample history.'
+                ));
+
+                const chooser=node('select');
+                chooser.setAttribute('aria-label','MBE experiment');
+
+                for(const exp of entries){
+                    const option=node('option',
+                        (exp.data.lab_id||nameOf(exp))+
+                        ' · '+(dateOf(exp.data)||'Undated')
+                    );
+                    option.value=exp.entry_id;
+                    chooser.append(option);
+                }
+
+                const nativeLink=node('div');
+                const frame=node('iframe');
+                frame.title='MBE Experiment — Read-only';
+                frame.style.cssText=
+                    'width:100%;height:80vh;min-height:600px;border:0;';
+
+                function showExperiment(){
+                    const exp=experiments.get(chooser.value);
+                    if(!exp)return;
+                    nativeLink.replaceChildren(linkFor(exp));
+                    frame.src='eln?'+new URLSearchParams({
+                        experiment:exp.entry_id
+                    }).toString();
+                }
+
+                chooser.onchange=showExperiment;
+
+                panel.append(chooser,nativeLink,frame);
+                showExperiment();
+                return;
+            }
+
             if(method==='Process history') {
                 panel.append(node('p','Full verified process history (independent of measurement scope).'));
                 const rows=await panelData('history:'+id,()=>history(base,life,id));
@@ -5721,9 +6136,50 @@
                         continue;
                     }
                     const fields={m_def:'*',name:'*',lab_id:'*',datetime:'*',figures:'*',data_file:'*'};
+                    if(method==='Growth'&&!item.manual){
+                        fields.hdf5_file='*';
+                        fields.steps='*';
+                        fields.shutters={
+                            name:'*',
+                            shutter_status:{
+                                time:'*',
+                                value:'*'
+                            }
+                        };
+                    }
                     if(method==='Hall')fields.results={name:'*'};
                     if(method==='AFM')fields.results={image:'*',crop_image:'*',roughness:'*',scale:'*',surface_features:'*'};
-                    const [e]=await datasetData(item.id+':'+(method==='AFM'?'afm':method==='Hall'?'hall':'figures'),()=>archives(base,[item.id],fields));
+                    if(method==='Reflectometry'){
+                        const lrFields={
+                            name:'*',
+                            wavelength:'*',
+                            incidence_angle:'*',
+                            laser_reflectance_intensity:{
+                                value:'*',
+                                time:'*'
+                            }
+                        };
+
+                        if(item.inline){
+                            fields.steps={
+                                in_situ_characterization:{
+                                    laser_reflectance:lrFields
+                                }
+                            };
+                        }else{
+                            Object.assign(fields,lrFields);
+                        }
+                    }
+
+                    const [e]=await datasetData(
+                        item.id+':'+(
+                            method==='Growth'?'growth-hdf5':
+                            method==='Reflectometry'?'reflectometry':
+                            method==='AFM'?'afm':
+                            method==='Hall'?'hall':'figures'
+                        ),
+                        ()=>archives(base,[item.id],fields)
+                    );
                     if(!e)throw Error('Entry inaccessible');
                     card.append(node('h3',nameOf(e)),linkFor(e));
                     if(method==='AFM')for(const r of e.data.results||[]) {
@@ -5736,24 +6192,37 @@
                     if(method==='Shutters')figures=figures.filter(f=>/shutter/i.test(f.label||''));
                     if(method==='Pyrometry')figures=figures.filter(f=>/temperat/i.test(f.label||''));
                     if(method==='Reflectometry'&&item.inline)figures=figures.filter(f=>/reflect|laser/i.test(f.label||''));
-                    if(e.data.data_file&&(
-                        method==='Growth'&&!item.manual ||
-                        method==='Reflectometry'&&item.inline&&!figures.length
-                    )){
+                    let growthCatalogReady=false;
+
+                    if(method==='Growth'&&!item.manual){
                         try{
-                            const extra=await datasetData(
-                                'epic-raw:'+e.entry_id+':'+method,
-                                ()=>epicRawFigures(base,e,method)
+                            const catalog=await root.PdiHdf5Channels.show(
+                                base,e,card,datasetData,plotLibrary
                             );
-                            figures=[...figures,...extra];
+
+                            growthCatalogReady=Boolean(catalog?.ready);
+
+                            figures=root.PdiHdf5Channels.remainingFigures(
+                                figures,e,catalog
+                            );
                         }catch(error){
                             card.append(node('p',
-                                'Could not load EPIC series: '+error.message
+                                'HDF5 channels unavailable: '+error.message
                             ));
                         }
                     }
-                    await showFigures(card,figures,method);
-                    if(!figures.length&&!(method==='AFM'&&(e.data.results||[]).some(r=>r.image||r.crop_image)))card.append(node('p','No ready-to-display figure in this archive. Open the original NOMAD entry for raw/HDF5 or plugin-specific data.'));
+                    const useH5Web=
+                        method==='Reflectometry'&&!figures.length;
+
+                    if(useH5Web){
+                        showNativeLR(
+                            base,e,item.inline,card,node
+                        );
+                    }else{
+                        await showFigures(card,figures,method);
+                    }
+
+                    if(!growthCatalogReady&&!useH5Web&&!figures.length&&!(method==='AFM'&&(e.data.results||[]).some(r=>r.image||r.crop_image)))card.append(node('p','No ready-to-display figure in this archive. Open the original NOMAD entry for raw/HDF5 or plugin-specific data.'));
                     if(method==='Growth'){
                         try{
                             await addRheedGrowthTimeline(card,item,life,catalog,scoped(),base,
@@ -5782,5 +6251,5 @@
         renderMenu();open('Overview');
         panelData('discover:'+id,()=>discover(base,life,id)).then(data=>{if(!alive())return;catalog=data;loading=false;status.textContent=data.issues.length?data.issues.join(' · '):'Linked data discovered. Select one or more methods.';renderMenu();}).catch(e=>{if(alive()){loading=false;status.textContent=e.message;renderMenu();}});
     }
-    return {Hall,HallFiles,HallSummary,hallDisplayScale,hallScaleTraces,hallGraphQuantity,hallThicknessParameters,hallThicknessOptions,growthGroups,layerSummary,loadLayers,renderLayerTable,openDossierPanel,closeDossierPanel,positionOf,reflectometryLink,lineage,relation,matchMeasurement,experimentLinks,uniqueLinks,methodOf,pages,discover,history,createCatalog,xrdFigureRows,xrdLayout,rsmKind,compactMapLayout,compactMapTraces,rawImageUrl,afmPreviewFile,loadFltPreview,afmPlot,mount};
+    return {nativeLRSpec,Hall,HallFiles,HallSummary,hallDisplayScale,hallScaleTraces,hallGraphQuantity,hallThicknessParameters,hallThicknessOptions,growthGroups,layerSummary,loadLayers,renderLayerTable,openDossierPanel,closeDossierPanel,positionOf,reflectometryLink,lineage,relation,matchMeasurement,experimentLinks,uniqueLinks,methodOf,pages,discover,history,createCatalog,xrdFigureRows,xrdLayout,rsmKind,compactMapLayout,compactMapTraces,rawImageUrl,afmPreviewFile,loadFltPreview,afmPlot,mount};
 });

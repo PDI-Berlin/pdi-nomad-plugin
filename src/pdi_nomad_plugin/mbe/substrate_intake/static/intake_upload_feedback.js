@@ -107,7 +107,29 @@
                 });
 
                 if (complete) {
-                    return {count: filenames.length, uploadId: uploadId};
+                    const result = {
+                        count: filenames.length,
+                        uploadId: uploadId
+                    };
+
+                    if (options.includeEntries) {
+                        result.entries = filenames.map(file => {
+                            const entry = actual.get(file);
+
+                            if (!entry?.entry_id || entry.mainfile !== file) {
+                                throw new Error(
+                                    'Generated entry identity mismatch: ' + file
+                                );
+                            }
+
+                            return {
+                                entry_id: entry.entry_id,
+                                mainfile: entry.mainfile
+                            };
+                        });
+                    }
+
+                    return result;
                 }
             }
             if (attempt < attempts) await sleep(waitMs);
