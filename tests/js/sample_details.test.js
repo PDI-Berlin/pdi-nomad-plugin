@@ -80,8 +80,8 @@ test('layer details decode actual dashboard film archive fields and preserve nom
     const data=Details.layerSummary(ref('film'),film);
     assert.equal(data.material,'BaSnO3');
     assert.equal(data.thickness,'20 nm');
-    assert.equal(data.nominal,'La · 1e19 cm^-3');
-    assert.equal(data.stored,'La · 1e+19 cm⁻³ · 1 at.% · 2 wt.%');
+    assert.equal(data.nominal,'La · 1E19 cm^-3');
+    assert.equal(data.stored,'La · 1E19 cm⁻³ · 1 at.% · 2 wt.%');
     const missing=Details.layerSummary(ref('film'),entry('film','Film'));
     assert.equal(missing.thickness,'Not specified');
     assert.equal(missing.nominal,'');

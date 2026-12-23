@@ -5,7 +5,7 @@
     if (root) root.PdiSampleDetails = api;
 })(typeof window !== 'undefined' ? window : null, function(root) {
     'use strict';
-    const METHODS = ['Overview','Layer structure','Process history','Growth','RHEED','Reflectometry','AFM','XRD','Hall','XPS','Light microscopy'];
+    const METHODS = ['Overview','Layer structure','Process history','MBE Experiment','Growth','RHEED','Reflectometry','AFM','XRD','Hall','XPS','Light microscopy'];
     const labels = {sample_cut:'Cutting',cleaning:'Cleaning',annealing:'Annealing',backside_coating:'Back coating'};
     const processTypes = {
         cleaning:'nomad_material_processing.general.Cleaning',
@@ -57,6 +57,23 @@
             ? rounded.toExponential() : String(rounded);
     };
     const finite = n => typeof n === 'number' && Number.isFinite(n);
+
+    const formatDopingNumber=n=>
+        formatNumber(n).replace(/e\+?/i,'E');
+
+    function formatNominalDoping(value){
+        if(!value)return value;
+
+        return value.replace(
+            /^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?=\s|$)/,
+            (text)=>{
+                const n=Number(text);
+                return Number.isFinite(n)
+                    ?formatDopingNumber(n):text;
+            }
+        );
+    }
+
     function layerSummary(link, entry) {
         const name = entry ? nameOf(entry) : link.name || link.lab_id || refId(link) || 'Layer';
         if (!entry || !entry.data?.m_def) return {name,missing:true};
@@ -70,10 +87,12 @@
         const description = String(d.description || '');
         const nominalElement = description.match(/^Nominal dopant:[ \t]*(.+)$/mi)?.[1]?.trim();
         const nominalValue = description.match(/^Nominal doping value:[ \t]*(.+)$/mi)?.[1]?.trim();
-        const nominal = [nominalElement,nominalValue].filter(Boolean).join(' · ');
+        const nominal = [
+            nominalElement,formatNominalDoping(nominalValue)
+        ].filter(Boolean).join(' · ');
         const stored = (d.dopants || []).map(dopant=>{
             const values = [];
-            if (finite(dopant.doping_level)) values.push(formatNumber(dopant.doping_level/1e6)+' cm⁻³');
+            if (finite(dopant.doping_level)) values.push(formatDopingNumber(dopant.doping_level/1e6)+' cm⁻³');
             if (finite(dopant.atomic_fraction)) values.push(formatNumber(dopant.atomic_fraction*100)+' at.%');
             if (finite(dopant.mass_fraction)) values.push(formatNumber(dopant.mass_fraction*100)+' wt.%');
             return [dopant.element,...values].filter(Boolean).join(' · ');
@@ -357,10 +376,24 @@
         const links=visibleLinks.filter(x=>x.method==='RHEED'&&x.rheedResults&&
             outputs.has(x.stage)&&(item.stageIds||[]).includes(x.stage));
         if(!links.length)return;
-        const section=node('section',null,'dossier-dataset');
+        const growth=card.querySelector('.pdi-growth-channels');
+        const footer=growth?.querySelector(
+            '.pdi-growth-extra-controls'
+        );
+
+        const section=node(
+            footer?'details':'section',
+            null,footer?undefined:'dossier-dataset'
+        );
+
         section.style.minWidth='0';
-        section.append(node('h3','RHEED acquisition timeline'));
-        const status=node('p','Loading timestamps…');section.append(status);card.append(section);
+        section.append(node(
+            footer?'summary':'h3','RHEED acquisition timeline'
+        ));
+
+        const status=node('p','Loading timestamps…');
+        section.append(status);
+        (footer||card).append(section);
         const events=[],issues=[];
         const recordingIds=new Set();
         for(const link of links){
@@ -387,13 +420,21 @@
                 if(!e)throw Error('Entry inaccessible');
                 // The MBE reference must match if present; never match siblings.
                 const linked=refId(e.data.mbe_experiment_ref);
-                if(linked!==experiment.entry_id){
+                if(linked&&linked!==experiment.entry_id){
                     issues.push('No matching explicit MBE reference for '+nameOf(e));
                     continue;
                 }
                 (e.data.results||[]).forEach((r,index)=>{
                     const stage=rheedStage(life,catalog.stages,r);
                     if(!stage||!links.some(l=>l.id===entryId&&l.stage===stage.id))return;
+                    if(!linked){
+                        const owners=new Set((life.experiments||[])
+                            .filter(x=>(x.data?.samples||[])
+                                .some(ref=>refId(ref)===stage.id))
+                            .map(x=>x.entry_id));
+                        if(owners.size!==1||
+                           !owners.has(experiment.entry_id))return;
+                    }
                     const ev=RheedTimeline.event(r,e,index);
                     if(ev)events.push(ev);
                     else issues.push('No usable timestamp: '+(r.name||index));
@@ -410,11 +451,11 @@
         }catch(error){issues.push('Growth interval unavailable: '+error.message);}
         const within=events.filter(e=>(windowStart===null||(e.end??e.start)>=windowStart)&&
             (windowEnd===null||e.start<=windowEnd));
-        const groups=RheedTimeline.groups(within);
+        const groups=RheedTimeline.groups(events);
         const byKey=new Map(groups.map(g=>[g.key,g]));
-        status.textContent=within.length+' acquisition records · '+groups.length+' time markers · '+
+        status.textContent=events.length+' acquisition records · '+groups.length+' time markers · '+
             (windowStart!==null&&windowEnd!==null?
-                (events.length-within.length)+' outside growth interval. ':
+                (events.length-within.length)+' outside growth interval, included in timeline. ':
                 'Growth interval incomplete; timeline extent is based on available timestamps. ')+
             'Local time: Europe/Berlin. Archive timestamps unchanged.';
         for(const issue of issues)section.append(node('p',issue));
@@ -430,10 +471,57 @@
         controls.append(mode);
         const thumbToggle=node('input');thumbToggle.type='checkbox';thumbToggle.checked=true;
         const thumbLabel=node('label');thumbLabel.append(thumbToggle,node('span',' RHEED thumbnails'));
-        controls.append(thumbLabel);section.append(controls);
+        controls.append(thumbLabel);
+
+        if(footer){
+            controls.style.flexDirection='column';
+            mode.style.maxWidth='100%';
+        }
+
+        const overlayToggle=node('input');
+        overlayToggle.type='checkbox';
+        overlayToggle.checked=true;
+
+        const overlayLabel=node('label');
+        overlayLabel.append(
+            overlayToggle,node('span',' RHEED markers')
+        );
+
+        controls.prepend(overlayLabel);
+
+        const offsetInput=node('input');
+        offsetInput.type='number';
+        offsetInput.value='0';
+        offsetInput.min='-1440';
+        offsetInput.max='1440';
+        offsetInput.step='any';
+        offsetInput.style.width='75px';
+
+        const offsetLabel=node('label');
+        offsetLabel.append(
+            node('span','Offset (min)'),offsetInput
+        );
+        controls.append(offsetLabel);
+
+        const timelineToggle=node('input');
+        timelineToggle.type='checkbox';
+        timelineToggle.checked=!footer;
+
+        const timelineLabel=node('label');
+        timelineLabel.append(
+            timelineToggle,node('span',' Separate timeline plot')
+        );
+
+        controls.append(timelineLabel);
+        section.append(controls);
         section.append(node('p','Purple flags: images / unknown-duration video start. Dark-green bars: recorded video interval. Click to inspect.'));
-        const thumbArea=node('div');section.append(thumbArea);
-        const graph=node('div');graph.style.width='100%';graph.style.height='185px';section.insertBefore(graph,thumbArea);
+        const timelinePanel=node('section',null,'dossier-dataset');
+        timelinePanel.style.display=timelineToggle.checked?'':'none';
+        const graph=node('div');
+        graph.style.width='100%';
+        graph.style.height='185px';
+        timelinePanel.append(graph);
+        (footer?card:section).append(timelinePanel);
         function dataCanvas(trace,maxWidth){
             const z=trace?.z;
             if(!Array.isArray(z)||!Array.isArray(z[0])||!z[0].length)return null;
@@ -459,7 +547,7 @@
         }
         const dialog=node('dialog');
         Object.assign(dialog.style,{maxWidth:'min(94vw,1100px)',maxHeight:'90vh',overflow:'auto',padding:'16px',border:'1px solid #aaa',borderRadius:'8px'});
-        section.append(dialog);
+        card.append(dialog);
         let selection=0;
         async function openGroup(key){
             const group=byKey.get(key);if(!group)return;
@@ -523,14 +611,65 @@
                         if(!r||!r.images||RheedTimeline.absolute(r.datetime)!==ev.start)continue;
                         const stage=rheedStage(life,catalog.stages,r);
                         if(!stage||!links.some(l=>l.id===ev.entry.entry_id&&l.stage===stage.id))continue;
-                        const c=dataCanvas(r.figures?.[0]?.figure?.data?.[0],'100px');
-                        if(!c)continue;
-                        const small=node('canvas');
-                        const scale=Math.min(1,100/c.width,64/c.height);
-                        small.width=Math.max(1,Math.round(c.width*scale));
-                        small.height=Math.max(1,Math.round(c.height*scale));
-                        small.getContext('2d').drawImage(c,0,0,small.width,small.height);
-                        return small.toDataURL('image/png');
+                        const candidates=(r.figures||[])
+                            .flatMap(f=>f.figure?.data||[])
+                            .filter(t=>t.z||t.source);
+
+                        for(const trace of candidates){
+                            const t={...trace,showscale:false};
+                            const original=/(?:^|[_-])original\\.tiff?$/i
+                                .test(String(r.images||ev.name));
+
+                            if(Array.isArray(t.z?.[0])){
+                                const dy=Math.max(1,Math.ceil(t.z.length/160));
+                                const dx=Math.max(1,Math.ceil(t.z[0].length/200));
+
+                                t.z=t.z.filter((_,i)=>i%dy===0)
+                                    .map(row=>row.filter((_,i)=>i%dx===0));
+
+                                delete t.x;
+                                delete t.y;
+
+                                if(original){
+                                    t.z=t.z.map(row=>row.map(v=>
+                                        Array.isArray(v)
+                                        ?0.2126*v[0]+0.7152*v[1]+0.0722*v[2]
+                                        :v));
+                                    t.type='heatmap';
+                                    t.colorscale=[[0,'#000000'],[1,'#ffffff']];
+                                    t.autocolorscale=false;
+                                    t.reversescale=false;
+                                }else if(t.type==='image'&&
+                                    !Array.isArray(t.z[0][0])){
+                                    t.type='heatmap';
+                                }
+                            }
+
+                            const host=node('div');
+                            Object.assign(host.style,{
+                                position:'fixed',left:'-10000px',top:'0',
+                                width:'100px',height:'64px'
+                            });
+                            card.append(host);
+
+                            try{
+                                await plotly.newPlot(host,[t],{
+                                    width:100,height:64,
+                                    margin:{l:0,r:0,b:0,t:0},
+                                    showlegend:false,
+                                    xaxis:{visible:false},
+                                    yaxis:{visible:false,autorange:'reversed',
+                                        scaleanchor:'x',scaleratio:1}
+                                },{staticPlot:true,displayModeBar:false});
+
+                                return await plotly.toImage(host,{
+                                    format:'png',width:100,height:64
+                                });
+                            }finally{
+                                plotly.purge(host);
+                                host.remove();
+                            }
+                        }
                     }catch(error){}
                 }
                 return null;
@@ -601,7 +740,11 @@
                         b.onclick=()=>openGroup(g.key).catch(error=>{status.textContent=error.message;});
                         rail.append(b);
                         previewFor(g).then(src=>{
-                            if(version!==st.version||!b.isConnected||!src)return;
+                            if(version!==st.version||!b.isConnected)return;
+                            if(!src){
+                                b.textContent='No preview';
+                                return;
+                            }
                             const img=node('img');img.src=src;img.alt='';
                             Object.assign(img.style,{
                                 maxWidth:'56px',maxHeight:'49px',
@@ -612,26 +755,71 @@
                     }
                 };
                 railPaints.set(gd,paint);
+            }
+
+            const paint=railPaints.get(gd);
+
+            if(typeof gd.removeListener==='function'){
+                gd.removeListener('plotly_relayout',paint);
+                gd.removeListener('plotly_afterplot',paint);
+                gd.on('plotly_relayout',paint);
+                gd.on('plotly_afterplot',paint);
+            }else if(!st.bound){
                 gd.on('plotly_relayout',paint);
                 gd.on('plotly_afterplot',paint);
             }
-            st.a=a;railPaints.get(gd)();
+
+            st.bound=true;
+            st.a=a;
+            paint();
         }
 
         const clicked=ev=>{
             const cd=ev.points?.[0]?.customdata;
             if(Array.isArray(cd)&&cd[0]==='pdi-rheed')openGroup(cd[1]).catch(error=>{status.textContent=error.message;});
         };
-        let lo=windowStart??Math.min(...groups.map(g=>g.start)),hi=windowEnd??Math.max(...groups.map(g=>g.end??g.start));
+        let lo=Math.min(windowStart??Infinity,...groups.map(g=>g.start)),
+            hi=Math.max(windowEnd??-Infinity,...groups.map(g=>g.end??g.start));
         if(hi<=lo){lo-=1000;hi+=1000;}
         const utc=RheedTimeline.localAxis(lo,hi);
-        await plotly.newPlot(graph,RheedTimeline.traces(groups.filter(g=>!g.video),utc),{
+        let standaloneTask=null;
+
+        async function renderStandalone(){
+            timelinePanel.style.display=
+                timelineToggle.checked?'':'none';
+
+            if(!timelineToggle.checked)return;
+
+            if(!standaloneTask){
+                standaloneTask=(async()=>{
+                    await plotly.newPlot(graph,RheedTimeline.traces(groups.filter(g=>!g.video),utc),{
             height:185,margin:{l:30,r:20,t:12,b:55},showlegend:false,
             xaxis:{type:'date',title:utc.label,range:[new Date(utc.lo).toISOString().slice(0,-1),new Date(utc.hi).toISOString().slice(0,-1)]},
             yaxis:{visible:false,range:[0,1],fixedrange:true}
-        },{responsive:true,displaylogo:false});
-        graph.on('plotly_click',clicked);
-        thumbnailRail(graph,utc);
+        },{responsive:true,displaylogo:false,scrollZoom:false});
+                    graph.on('plotly_click',clicked);
+                    thumbnailRail(graph,utc);
+                })().catch(error=>{
+                    standaloneTask=null;
+                    throw error;
+                });
+            }
+
+            await standaloneTask;
+
+            if(timelineToggle.checked){
+                await plotly.Plots.resize(graph);
+                thumbnailRail(graph,utc);
+            }
+        }
+
+        timelineToggle.onchange=()=>{
+            renderStandalone().catch(error=>{
+                status.textContent=error.message;
+            });
+        };
+
+        if(timelineToggle.checked)await renderStandalone();
         // Keep a keyboard-accessible event list without forcing image downloads.
         const list=node('details');list.append(node('summary','Acquisition list ('+groups.length+')'));
         for(const g of groups){
@@ -639,8 +827,81 @@
             b.style.display='block';b.onclick=()=>openGroup(g.key).catch(error=>{status.textContent=error.message;});list.append(b);
         }
         section.append(list);
+        function overlayAxis(data){
+            const a=RheedTimeline.axis(data,mode.value);
+            if(!a)return null;
+
+            const minutes=Math.max(-1440,Math.min(
+                1440,Number(offsetInput.value)||0
+            ));
+
+            if(!minutes)return a;
+
+            return {
+                ...a,
+                map:t=>{
+                    const value=a.map(t);
+                    return Number.isFinite(value)
+                        ?value+minutes*60000:value;
+                }
+            };
+        }
+
+        function decorate(model){
+            if(!overlayToggle.checked)return null;
+
+            const a=overlayAxis(model.data);
+            if(!a)return null;
+
+            root.PdiHdf5Channels.addRheedGrowthOverlay(
+                model,yaxis=>RheedTimeline.traces(
+                    groups.filter(g=>!g.video),a,yaxis
+                )
+            );
+
+            return a;
+        }
+
+        function afterDraw(gd,a){
+            if(!a){
+                const st=railStates.get(gd);
+
+                if(st){
+                    st.a=null;
+                    st.rail.style.display='none';
+
+                    if(!gd._fullLayout)st.bound=false;
+                }
+
+                if(!gd._fullLayout)
+                    gd._pdiRheedTimelineClick=false;
+
+                return;
+            }
+
+            if(typeof gd.removeListener==='function'){
+                gd.removeListener('plotly_click',clicked);
+                gd.on('plotly_click',clicked);
+            }else if(!gd._pdiRheedTimelineClick){
+                gd.on('plotly_click',clicked);
+            }
+
+            gd._pdiRheedTimelineClick=true;
+            thumbnailRail(gd,a);
+        }
+
+        if(growth){
+            growth._pdiRheedIntegration={
+                decorate,afterDraw
+            };
+        }
+
         let queue=Promise.resolve();
         function overlay(){
+            if(typeof growth?._pdiGrowthRedraw==='function'){
+                void growth._pdiGrowthRedraw();
+                return;
+            }
             queue=queue.then(async()=>{
                 if(!section.isConnected)return;
                 let count=0;
@@ -648,7 +909,8 @@
                     if(!gd.isConnected||gd._fullLayout?.xaxis?.type!=='date')continue;
                     const existing=(gd.data||[]).map((t,i)=>t.meta==='pdi-rheed'?i:-1).filter(i=>i>=0);
                     if(existing.length)await plotly.deleteTraces(gd,existing);
-                    const a=RheedTimeline.axis(gd.data||[],mode.value);
+                    const a=overlayToggle.checked
+                        ?overlayAxis(gd.data||[]):null;
                     if(!a){thumbnailRail(gd,null);continue;}
                     let n=gd._pdiRheedAxis||90;
                     if(!gd._pdiRheedAxis)while(gd.layout?.['yaxis'+n])n++;
@@ -665,7 +927,21 @@
                 controls.title=count+' growth plots annotated';
             }).catch(error=>{status.textContent+=' · Overlay: '+error.message;});
         }
-        mode.onchange=overlay;thumbToggle.onchange=()=>{ for(const paint of railPaints.values())paint(); };overlay();
+        mode.onchange=overlay;
+        overlayToggle.onchange=overlay;
+
+        offsetInput.onchange=()=>{
+            if(!offsetInput.checkValidity())
+                offsetInput.value='0';
+
+            overlay();
+        };
+
+        thumbToggle.onchange=()=>{
+            for(const paint of railPaints.values())paint();
+        };
+
+        overlay();
     }
 
     function rheedH5Rows(text){
@@ -843,11 +1119,219 @@
             return [...groups].sort(([a],[b])=>a.localeCompare(b,undefined,{numeric:true}))
                 .map(([run,experimentIds])=>({run,experimentIds}));
         });
-        const runSamples=run=>memo(cache,'run:'+run,async()=>{
+
+        const readFilterExperiments=reader({
+            m_def:'*',lab_id:'*',datetime:'*',
+            description:'*',samples:'*'
+        });
+        const readFilterStacks=reader({
+            m_def:'*',layers:'*'
+        });
+        const readFilterFilms=reader({
+            m_def:'*',
+            components:{
+                name:'*',
+                pure_substance:{name:'*',molecular_formula:'*'}
+            }
+        });
+
+        const normalizeMaterial=value=>String(value||'')
+            .trim().replace(/\s+/g,'')
+            .replace(/[₀-₉]/g,c=>'₀₁₂₃₄₅₆₇₈₉'.indexOf(c));
+
+        async function readBatches(read,ids){
+            const result=[];
+            ids=uniqueIds(ids);
+            for(let i=0;i<ids.length;i+=300) {
+                const batches=[];
+                for(let j=i;j<Math.min(i+300,ids.length);j+=100)
+                    batches.push(read(ids.slice(j,j+100)));
+
+                const rows=await Promise.all(batches);
+                result.push(...rows.flat());
+            }
+            return result;
+        }
+
+
+        const selection=(value,normalize)=>uniqueIds(
+            (Array.isArray(value)?value:[value]).map(normalize)
+        );
+
+        const growerNames=d=>(
+            String(d.description||'').match(
+                /^Grower:[ \t]*([^\r\n]+)/mi
+            )?.[1]||''
+        ).split(';').map(v=>v.trim()).filter(Boolean);
+
+        const matches=(available,selected,mode)=>
+            !selected.length||(mode==='and'
+                ?selected.every(v=>available.has(v))
+                :selected.some(v=>available.has(v)));
+
+        async function stackMaterials(experiments){
+            const stacks=await readBatches(
+                readFilterStacks,
+                experiments.flatMap(e=>idsOf(e.data.samples))
+            );
+
+            const films=await readBatches(
+                readFilterFilms,
+                stacks.flatMap(e=>idsOf(e.data.layers))
+            );
+
+            const materialsByFilm=new Map(films.map(e=>[
+                e.entry_id,
+                (e.data.components||[]).map(c=>
+                    normalizeMaterial(
+                        c.pure_substance?.molecular_formula||
+                        c.pure_substance?.name||c.name
+                    )
+                ).filter(Boolean)
+            ]));
+
+            return new Map(stacks.map(e=>[
+                e.entry_id,
+                new Set(idsOf(e.data.layers).flatMap(
+                    id=>materialsByFilm.get(id)||[]
+                ))
+            ]));
+        }
+
+        const filterExperiments=async groups=>readBatches(
+            readFilterExperiments,
+            groups.flatMap(g=>g.experimentIds)
+        );
+
+        const filterGrowerOptions=()=>memo(
+            cache,'filter-growers',async()=>{
+                const experiments=await filterExperiments(
+                    await runs()
+                );
+
+                const growers=new Map();
+
+                for(const e of experiments)
+                    for(const name of growerNames(e.data))
+                        growers.set(name.toLowerCase(),name);
+
+                return {
+                    growers:[...growers.values()].sort(
+                        (a,b)=>a.localeCompare(b)
+                    )
+                };
+            }
+        );
+
+        const filterMaterialOptions=()=>memo(
+            cache,'filter-materials',async()=>{
+                const experiments=await filterExperiments(
+                    await runs()
+                );
+
+                const materials=await stackMaterials(experiments);
+
+                return {
+                    materials:uniqueIds(
+                        [...materials.values()].flatMap(
+                            v=>[...v]
+                        )
+                    ).sort((a,b)=>a.localeCompare(b))
+                };
+            }
+        );
+
+        const filterOptions=async(kind)=>{
+            if(kind==='grower')
+                return filterGrowerOptions();
+
+            if(kind==='material')
+                return filterMaterialOptions();
+
+            // Preserve the original combined interface.
+            const [materials,growers]=await Promise.all([
+                filterMaterialOptions(),
+                filterGrowerOptions()
+            ]);
+
+            return {...materials,...growers};
+        };
+
+        async function filterRuns(filters={}){
+            const groups=await runs();
+            const materials=selection(
+                filters.materials??filters.material,
+                normalizeMaterial
+            );
+            const growers=selection(
+                filters.growers??filters.grower,
+                v=>String(v||'').trim().toLowerCase()
+            );
+            const from=filters.from||'',to=filters.to||'';
+
+            if(from&&to&&from>to)
+                throw Error('Start date must not follow end date');
+
+            if(!materials.length&&!growers.length&&!from&&!to)
+                return groups;
+
+            const experiments=await filterExperiments(groups);
+
+            const candidates=experiments.filter(e=>{
+                const d=e.data;
+                const authors=new Set(
+                    growerNames(d).map(v=>v.toLowerCase())
+                );
+                const date=(
+                    String(d.description||'').match(
+                        /^ELN experiment date:[ \t]*(\d{4}-\d{2}-\d{2})/mi
+                    )?.[1]||String(d.datetime||'').slice(0,10)
+                );
+
+                if(!matches(authors,growers,filters.growerMode))
+                    return false;
+                if((from||to)&&!/^\d{4}-\d{2}-\d{2}$/.test(date))
+                    return false;
+                if(from&&date<from)return false;
+                if(to&&date>to)return false;
+                return true;
+            });
+
+            const byStack=materials.length
+                ?await stackMaterials(candidates):null;
+
+            const matched=new Map(candidates.map(e=>[
+                e.entry_id,
+                idsOf(e.data.samples).filter(id=>
+                    !byStack||matches(
+                        byStack.get(id)||new Set(),
+                        materials,filters.materialMode
+                    )
+                )
+            ]));
+
+            return groups.flatMap(g=>{
+                const outputIds=uniqueIds(
+                    g.experimentIds.flatMap(id=>matched.get(id)||[])
+                );
+                return outputIds.length?[{
+                    ...g,outputIds,
+                    experimentIds:g.experimentIds.filter(
+                        id=>matched.get(id)?.length
+                    )
+                }]:[];
+            });
+        }
+
+        const runSamples=(run,outputIds=null)=>memo(
+            cache,'run:'+run+':'+JSON.stringify(outputIds),async()=>{
+
             const group=(await runs()).find(g=>g.run===run);
             if(!group)return [];
             const experiments=await readExperiments(group.experimentIds);
-            const direct=new Set(experiments.flatMap(e=>idsOf(e.data.samples)));
+            const direct=new Set(
+                outputIds??experiments.flatMap(e=>idsOf(e.data.samples))
+            );
             const known=new Map(), seen=new Set(), pending=[...direct];
             // Find cut/parent descendants of this run, stopping at subsequent direct growth outputs.
             while(pending.length) {
@@ -912,7 +1396,7 @@
                 cuts:[...cuts.values()],detailsLoaded:true,
                 ...api.build([...samples.values()],[...experiments.values()],[...holders.values()],[...cuts.values()])};
         });
-        return {runs,runSamples,sampleLife,
+        return {runs,filterOptions,filterRuns,runSamples,sampleLife,
             panel:(key,load)=>memo(panels,key,load,48),
             dataset:(key,load)=>memo(datasets,key,load,12)};
     }
@@ -5066,6 +5550,221 @@
         await activate(first?first[0]:'vdp');
     }
 
+    function nativeLRSpec(e,measurement){
+        const intensity=measurement?.laser_reflectance_intensity;
+
+        if(!intensity?.value&&!intensity?.time)return null;
+
+        function parse(ref){
+            if(typeof ref!=='string'){
+                throw Error('Missing native HDF5 reference');
+            }
+
+            const m=ref.match(
+                /^\/uploads\/([-_A-Za-z0-9]+)\/raw\/(.+)#(\/.+)$/
+            );
+
+            if(!m){
+                throw Error('Unsupported native HDF5 reference');
+            }
+
+            const [,uploadId,file,path]=m;
+
+            if(
+                uploadId!==e.upload_id||
+                file.includes('\\')||
+                file.split('/').includes('..')||
+                path.split('/').includes('..')
+            ){
+                throw Error('Invalid HDF5 reference identity');
+            }
+
+            return {uploadId,file,path};
+        }
+
+        const value=parse(intensity.value);
+        const time=parse(intensity.time);
+
+        if(
+            value.uploadId!==time.uploadId||
+            value.file!==time.file||
+            !value.path.endsWith('/value')
+        ){
+            throw Error('Inconsistent LR HDF5 references');
+        }
+
+        const group=value.path.slice(0,-'/value'.length);
+
+        if(!group||time.path!==group+'/time'){
+            throw Error('Inconsistent LR time axis');
+        }
+
+        return {
+            uploadId:value.uploadId,
+            file:value.file,
+            path:group
+        };
+    }
+
+
+    async function showAbsoluteNativeLR(endpoint,spec,target){
+        async function read(name){
+            const url=new URL(endpoint+'/data',root.location.origin);
+            url.searchParams.set('upload_id',spec.uploadId);
+            url.searchParams.set('source','raw');
+            url.searchParams.set('file',spec.file);
+            url.searchParams.set('path',spec.path+'/'+name);
+            url.searchParams.set('format','json');
+
+            const r=await root.fetch(url.href,{credentials:'same-origin'});
+            if(!r.ok)throw Error('LR data: HTTP '+r.status);
+            return r.json();
+        }
+
+        const [timestamps,values]=await Promise.all([
+            read('timestamp'),read('value')
+        ]);
+
+        if(!Array.isArray(timestamps)||!Array.isArray(values)||
+            !timestamps.length||timestamps.length!==values.length)
+            throw Error('Invalid LR timestamp/value arrays');
+
+        const x=timestamps.map(value=>{
+            const m=String(value).trim().match(
+                /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?$/
+            );
+            if(!m)throw Error('Invalid EPIC timestamp');
+            return m[1]+' '+m[2]+'.'+
+                (m[3]||'').padEnd(3,'0').slice(0,3);
+        });
+
+        if(!root.Plotly)throw Error('Plotly unavailable');
+
+        target.textContent='';
+
+        await root.Plotly.newPlot(target,[{
+            type:'scattergl',
+            mode:'lines',
+            name:'Laser reflectometry',
+            x,
+            y:values.map(v=>Number.isFinite(v)?v:null),
+            connectgaps:false,
+            line:{color:'#244d9b',width:1.5},
+            hovertemplate:'%{x|%d.%m.%Y %H:%M:%S.%L}<br>LR: %{y:.6g}<extra></extra>'
+        }],{
+            height:420,
+            autosize:true,
+            dragmode:'zoom',
+            margin:{l:70,r:20,t:20,b:80},
+            xaxis:{
+                type:'date',
+                title:'Date and time (Berlin)',
+                tickformat:'%d.%m.%Y<br>%H:%M:%S'
+            },
+            yaxis:{title:'LR intensity',fixedrange:false}
+        },{responsive:true,displaylogo:false});
+    }
+
+    function showNativeLR(base,e,inline,card,node){
+        const records=inline?
+            (e.data.steps||[]).flatMap(
+                step=>step.in_situ_characterization
+                    ?.laser_reflectance||[]
+            ):[e.data];
+
+        let count=0;
+        let failed=false;
+
+        for(const measurement of records){
+            try{
+                const spec=nativeLRSpec(e,measurement);
+
+                if(!spec)continue;
+
+                const api=new URL(base,root.location.href);
+
+                if(
+                    api.origin!==root.location.origin||
+                    !/\/api\/v1\/?$/.test(api.pathname)
+                ){
+                    throw Error('Invalid NOMAD API base');
+                }
+
+                const endpoint=api.pathname.replace(
+                    /\/api\/v1\/?$/,
+                    '/h5grove'
+                );
+
+                const url=new URL(
+                    'static/h5web_lr/index.html',
+                    root.document.baseURI
+                );
+
+                url.searchParams.set(
+                    'upload_id',spec.uploadId
+                );
+
+                url.searchParams.set('file',spec.file);
+                url.searchParams.set('path',spec.path);
+                url.searchParams.set('api',endpoint);
+
+                const labels=['Laser reflectometry'];
+
+                if(Number.isFinite(measurement.wavelength)){
+                    labels.push(
+                        Number(
+                            (measurement.wavelength*1e9).toPrecision(8)
+                        )+' nm'
+                    );
+                }
+
+                if(Number.isFinite(measurement.incidence_angle)){
+                    labels.push(
+                        measurement.incidence_angle+'°'
+                    );
+                }
+
+                card.append(node('p',labels.join(' · ')));
+
+                const frame=node('iframe');
+
+                frame.title=labels.join(' · ');
+                frame.src=url.href;
+                frame.loading='lazy';
+
+                frame.style.width='100%';
+                frame.style.height='520px';
+                frame.style.border='0';
+
+                const chart=node('div','Loading reflectometry...');
+                const raw=node('details');
+                raw.append(node('summary','Raw HDF5 viewer (elapsed seconds)'),frame);
+                card.append(chart,raw);
+
+                showAbsoluteNativeLR(endpoint,spec,chart).catch(error=>{
+                    chart.textContent='LR plot: '+error.message;
+                    raw.open=true;
+                });
+                count++;
+
+            }catch(error){
+                failed=true;
+
+                card.append(node(
+                    'p',
+                    'Laser reflectometry unavailable: '+
+                    error.message
+                ));
+            }
+        }
+
+        if(!count&&!failed){
+            card.append(node(
+                'p','No laser reflectometry data available.'
+            ));
+        }
+    }
+
     async function epicRawFigures(base,e,method){
         const path=e.data.data_file;
         if(!path||!rawImageUrl(base,e,path))return [];
@@ -5111,26 +5810,6 @@
             };
         }
 
-        if(method==='Reflectometry'){
-            const d=parse(await read('LR.txt'));
-            if(!d.x.length)throw Error('No valid LR data');
-            let label='Laser reflectometry';
-            try{
-                const meta=await read('LR_meta.txt');
-                const settings=[...new Set(meta.split(/\r?\n/)
-                    .filter(l=>/^\d{2}\/\d{2}\/\d{4}/.test(l))
-                    .map(l=>l.split(',').slice(1,3).join(',')))];
-                if(settings.length===1){
-                    const [w,a]=settings[0].split(',');
-                    if(w&&a)label+=' · '+w+' nm · '+a+'°';
-                }else if(settings.length>1){
-                    label+=' · changing laser settings';
-                }
-            }catch(_){}
-            return [figure(label,[{
-                ...d,type:'scattergl',mode:'lines',name:'LR'
-            }],'LR intensity (instrument units)')];
-        }
 
         const url=base.replace(/\/$/,'')+'/uploads/'+
             encodeURIComponent(e.upload_id)+'/rawdir/'+
@@ -5261,7 +5940,7 @@
         const urlFor=e=>root.PdiSampleLifecycle.entryUrl(base,e.upload_id,e.entry_id,root.NOMAD_GUI_VERSION);
         const linkFor=e=>{if(!e.upload_id||!e.entry_id)return node('span','Entry link unavailable');const a=node('a','Open NOMAD entry ↗');a.href=urlFor(e);a.target='_blank';a.rel='noopener';return a;};
         const scoped=()=>catalog.links.filter(x=>scope.value==='all'||(scope.value==='current'?x.stageIds.includes(id):catalog.stages.some(s=>x.stageIds.includes(s.id)&&s.scope==='Original substrate')));
-        const summary=method=>['Overview','Layer structure','Process history'].includes(method);
+        const summary=method=>['Overview','Layer structure','Process history','MBE Experiment'].includes(method);
         async function plotLibrary() {
             if(root.Plotly) return root.Plotly;
             if(!root.pdiPlotlyPromise) root.pdiPlotlyPromise=new Promise((resolve,reject)=>{
@@ -5354,7 +6033,7 @@
                     const map=xrd&&!!rsmKind(f);
                     const target=node('div',null,'dossier-plot'+(map?' dossier-map-plot':''));cell.append(target);
                     const plotly=await plotLibrary();
-                    if(target.isConnected) await plotly.newPlot(target,map?compactMapTraces(f.figure.data):f.figure.data,map?compactMapLayout(f.figure.layout):xrd?xrdLayout(f.figure.layout):f.figure.layout||{}, {responsive:true,displaylogo:false});
+                    if(target.isConnected) await plotly.newPlot(target,map?compactMapTraces(f.figure.data):f.figure.data,map?compactMapLayout(f.figure.layout):xrd?xrdLayout(f.figure.layout):f.figure.layout||{}, {responsive:true,displaylogo:false,scrollZoom:false});
                 }
             }
         }
@@ -5378,7 +6057,7 @@
                     const plot=afmPlot(preview), target=node('div',null,'dossier-plot dossier-map-plot');
                     card.append(target);
                     const plotly=await plotLibrary();
-                    if(target.isConnected)await plotly.newPlot(target,plot.data,plot.layout,{responsive:true,displaylogo:false});
+                    if(target.isConnected)await plotly.newPlot(target,plot.data,plot.layout,{responsive:true,displaylogo:false,scrollZoom:false});
                 }catch(error){status.textContent='Could not display FLT: '+error.message;}
             }
             if(!file) {
@@ -5404,6 +6083,66 @@
                 else panel.append(node('p','No layer references available.'));
                 return;
             }
+            if(method==='MBE Experiment') {
+                const stageIds=new Set(catalog.stages.map(s=>s.id));
+                const experiments=new Map();
+
+                for(const exp of life.experiments||[]){
+                    if(!exp.entry_id)continue;
+                    const outputs=(exp.data?.samples||[]).map(refId);
+                    if(!outputs.some(id=>stageIds.has(id)))continue;
+                    experiments.set(exp.entry_id,exp);
+                }
+
+                const entries=[...experiments.values()].sort((a,b)=>
+                    String(dateOf(b.data)||'').localeCompare(
+                        String(dateOf(a.data)||'')
+                    )
+                );
+
+                if(!entries.length){
+                    panel.append(node('p','No linked MBE experiment found.'));
+                    return;
+                }
+
+                panel.append(node('p',
+                    'Read-only MBE documentation across the sample history.'
+                ));
+
+                const chooser=node('select');
+                chooser.setAttribute('aria-label','MBE experiment');
+
+                for(const exp of entries){
+                    const option=node('option',
+                        (exp.data.lab_id||nameOf(exp))+
+                        ' · '+(dateOf(exp.data)||'Undated')
+                    );
+                    option.value=exp.entry_id;
+                    chooser.append(option);
+                }
+
+                const nativeLink=node('div');
+                const frame=node('iframe');
+                frame.title='MBE Experiment — Read-only';
+                frame.style.cssText=
+                    'width:100%;height:80vh;min-height:600px;border:0;';
+
+                function showExperiment(){
+                    const exp=experiments.get(chooser.value);
+                    if(!exp)return;
+                    nativeLink.replaceChildren(linkFor(exp));
+                    frame.src='eln?'+new URLSearchParams({
+                        experiment:exp.entry_id
+                    }).toString();
+                }
+
+                chooser.onchange=showExperiment;
+
+                panel.append(chooser,nativeLink,frame);
+                showExperiment();
+                return;
+            }
+
             if(method==='Process history') {
                 panel.append(node('p','Full verified process history (independent of measurement scope).'));
                 const rows=await panelData('history:'+id,()=>history(base,life,id));
@@ -5618,14 +6357,37 @@
                                 cell.append(target);
 
                                 try {
+                                    const original=/(?:^|[_-])original\.tiff?$/i
+                                        .test(file.split('/').pop()) &&
+                                        !/andre\.col/i.test(file);
+
                                     const traces=f.figure.data.map(t=>{
-                                        if(t.type==='image'&&
-                                           Array.isArray(t.z?.[0])&&
-                                           !Array.isArray(t.z[0][0])){
+                                        if(original && Array.isArray(t.z?.[0])){
+                                            const z=t.z.map(row=>row.map(pixel=>{
+                                                if(!Array.isArray(pixel))
+                                                    return pixel;
+                                                return 0.2126*pixel[0]+
+                                                    0.7152*pixel[1]+
+                                                    0.0722*pixel[2];
+                                            }));
+
                                             return {
                                                 type:'heatmap',
-                                                z:t.z,
-                                                colorscale:'Gray',
+                                                z,
+                                                colorscale:[[0,'#000000'],[1,'#ffffff']],
+                                                autocolorscale:false,
+                                                reversescale:false,
+                                                showscale:false,
+                                                zsmooth:false
+                                            };
+                                        }
+
+                                        if(t.type==='image' &&
+                                           Array.isArray(t.z?.[0]) &&
+                                           !Array.isArray(t.z[0][0])){
+                                            return {
+                                                ...t,
+                                                type:'heatmap',
                                                 showscale:false,
                                                 zsmooth:false
                                             };
@@ -5674,6 +6436,8 @@
                                         {responsive:false,displaylogo:false}
                                     );
 
+
+
                                     if(typeof ResizeObserver!=='undefined'){
                                         const observer=new ResizeObserver(()=>{
                                             if(!target.isConnected){
@@ -5721,9 +6485,50 @@
                         continue;
                     }
                     const fields={m_def:'*',name:'*',lab_id:'*',datetime:'*',figures:'*',data_file:'*'};
+                    if(method==='Growth'&&!item.manual){
+                        fields.hdf5_file='*';
+                        fields.steps='*';
+                        fields.shutters={
+                            name:'*',
+                            shutter_status:{
+                                time:'*',
+                                value:'*'
+                            }
+                        };
+                    }
                     if(method==='Hall')fields.results={name:'*'};
                     if(method==='AFM')fields.results={image:'*',crop_image:'*',roughness:'*',scale:'*',surface_features:'*'};
-                    const [e]=await datasetData(item.id+':'+(method==='AFM'?'afm':method==='Hall'?'hall':'figures'),()=>archives(base,[item.id],fields));
+                    if(method==='Reflectometry'){
+                        const lrFields={
+                            name:'*',
+                            wavelength:'*',
+                            incidence_angle:'*',
+                            laser_reflectance_intensity:{
+                                value:'*',
+                                time:'*'
+                            }
+                        };
+
+                        if(item.inline){
+                            fields.steps={
+                                in_situ_characterization:{
+                                    laser_reflectance:lrFields
+                                }
+                            };
+                        }else{
+                            Object.assign(fields,lrFields);
+                        }
+                    }
+
+                    const [e]=await datasetData(
+                        item.id+':'+(
+                            method==='Growth'?'growth-hdf5':
+                            method==='Reflectometry'?'reflectometry':
+                            method==='AFM'?'afm':
+                            method==='Hall'?'hall':'figures'
+                        ),
+                        ()=>archives(base,[item.id],fields)
+                    );
                     if(!e)throw Error('Entry inaccessible');
                     card.append(node('h3',nameOf(e)),linkFor(e));
                     if(method==='AFM')for(const r of e.data.results||[]) {
@@ -5736,24 +6541,123 @@
                     if(method==='Shutters')figures=figures.filter(f=>/shutter/i.test(f.label||''));
                     if(method==='Pyrometry')figures=figures.filter(f=>/temperat/i.test(f.label||''));
                     if(method==='Reflectometry'&&item.inline)figures=figures.filter(f=>/reflect|laser/i.test(f.label||''));
-                    if(e.data.data_file&&(
-                        method==='Growth'&&!item.manual ||
-                        method==='Reflectometry'&&item.inline&&!figures.length
-                    )){
+                    let growthCatalogReady=false;
+
+                    if(method==='Growth'&&!item.manual){
                         try{
-                            const extra=await datasetData(
-                                'epic-raw:'+e.entry_id+':'+method,
-                                ()=>epicRawFigures(base,e,method)
+                            let growthLayers=[];
+
+                            try{
+                                growthLayers=await panelData(
+                                    'layers:'+id,
+                                    ()=>loadLayers(base,id)
+                                );
+                            }catch(error){
+                                console.warn(
+                                    'Growth layer context unavailable',
+                                    error
+                                );
+                            }
+
+                            const catalog=await root.PdiHdf5Channels.show(
+                                base,e,card,datasetData,plotLibrary,
+                                {layers:growthLayers}
                             );
-                            figures=[...figures,...extra];
+
+                            growthCatalogReady=Boolean(catalog?.ready);
+
+                            figures=root.PdiHdf5Channels.remainingFigures(
+                                figures,e,catalog
+                            );
                         }catch(error){
                             card.append(node('p',
-                                'Could not load EPIC series: '+error.message
+                                'HDF5 channels unavailable: '+error.message
                             ));
                         }
                     }
-                    await showFigures(card,figures,method);
-                    if(!figures.length&&!(method==='AFM'&&(e.data.results||[]).some(r=>r.image||r.crop_image)))card.append(node('p','No ready-to-display figure in this archive. Open the original NOMAD entry for raw/HDF5 or plugin-specific data.'));
+                    if(method==='Growth'&&growthCatalogReady){
+                        const footer=card.querySelector(
+                            '.pdi-growth-extra-controls'
+                        );
+
+                        const legacyGas=(e.data.figures||[]).filter(f=>
+                            /^gas flows?$/i.test(
+                                String(f.label||'').trim()
+                            )
+                        );
+
+                        if(footer&&legacyGas.length){
+                            figures=figures.filter(f=>
+                                !legacyGas.includes(f)
+                            );
+
+                            const options=node('details');
+                            options.append(node(
+                                'summary','Cell flux / Gas flows'
+                            ));
+
+                            const box=node('input');
+                            box.type='checkbox';
+                            box.checked=false;
+
+                            const label=node('label');
+                            label.append(box,node(
+                                'span','Show archived plot'
+                            ));
+                            options.append(label);
+                            footer.append(options);
+
+                            const panel=node(
+                                'section',null,'dossier-dataset'
+                            );
+                            panel.style.display='none';
+                            card.append(panel);
+
+                            let built=false;
+
+                            box.onchange=async()=>{
+                                panel.style.display=box.checked
+                                    ?'':'none';
+
+                                if(!box.checked)return;
+
+                                try{
+                                    if(!built){
+                                        built=true;
+                                        await showFigures(
+                                            panel,legacyGas,'Growth'
+                                        );
+                                    }else{
+                                        const plotly=await plotLibrary();
+
+                                        for(const gd of panel.querySelectorAll(
+                                            '.js-plotly-plot'
+                                        )){
+                                            await plotly.Plots.resize(gd);
+                                        }
+                                    }
+                                }catch(error){
+                                    built=false;
+                                    panel.replaceChildren(node(
+                                        'p',error.message
+                                    ));
+                                }
+                            };
+                        }
+                    }
+
+                    const useH5Web=
+                        method==='Reflectometry'&&!figures.length;
+
+                    if(useH5Web){
+                        showNativeLR(
+                            base,e,item.inline,card,node
+                        );
+                    }else{
+                        await showFigures(card,figures,method);
+                    }
+
+                    if(!growthCatalogReady&&!useH5Web&&!figures.length&&!(method==='AFM'&&(e.data.results||[]).some(r=>r.image||r.crop_image)))card.append(node('p','No ready-to-display figure in this archive. Open the original NOMAD entry for raw/HDF5 or plugin-specific data.'));
                     if(method==='Growth'){
                         try{
                             await addRheedGrowthTimeline(card,item,life,catalog,scoped(),base,
@@ -5782,5 +6686,5 @@
         renderMenu();open('Overview');
         panelData('discover:'+id,()=>discover(base,life,id)).then(data=>{if(!alive())return;catalog=data;loading=false;status.textContent=data.issues.length?data.issues.join(' · '):'Linked data discovered. Select one or more methods.';renderMenu();}).catch(e=>{if(alive()){loading=false;status.textContent=e.message;renderMenu();}});
     }
-    return {Hall,HallFiles,HallSummary,hallDisplayScale,hallScaleTraces,hallGraphQuantity,hallThicknessParameters,hallThicknessOptions,growthGroups,layerSummary,loadLayers,renderLayerTable,openDossierPanel,closeDossierPanel,positionOf,reflectometryLink,lineage,relation,matchMeasurement,experimentLinks,uniqueLinks,methodOf,pages,discover,history,createCatalog,xrdFigureRows,xrdLayout,rsmKind,compactMapLayout,compactMapTraces,rawImageUrl,afmPreviewFile,loadFltPreview,afmPlot,mount};
+    return {nativeLRSpec,Hall,HallFiles,HallSummary,hallDisplayScale,hallScaleTraces,hallGraphQuantity,hallThicknessParameters,hallThicknessOptions,growthGroups,layerSummary,loadLayers,renderLayerTable,openDossierPanel,closeDossierPanel,positionOf,reflectometryLink,lineage,relation,matchMeasurement,experimentLinks,uniqueLinks,methodOf,pages,discover,history,createCatalog,xrdFigureRows,xrdLayout,rsmKind,compactMapLayout,compactMapTraces,rawImageUrl,afmPreviewFile,loadFltPreview,afmPlot,mount};
 });

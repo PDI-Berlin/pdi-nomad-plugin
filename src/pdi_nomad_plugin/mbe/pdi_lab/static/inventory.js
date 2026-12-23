@@ -171,6 +171,19 @@ function ancestorsOf(id, parents) {
     return ids;
 }
 
+function openBatchRepairForm(batchId) {
+    const base = API.replace(/\/api\/v1$/, '');
+    const params = new URLSearchParams({repair:'1'});
+
+    if (batchId) params.set('batch',batchId);
+
+    window.open(
+        base+'/dashboards/substrate-intake/?'+params,
+        '_blank',
+        'noopener'
+    );
+}
+
 function renderMaterial(name, samples) {
     const keys = ['processed','annealed','cleaned','etched','backcoated'];
     const counts = {total:samples.length};
@@ -210,6 +223,15 @@ function renderMaterial(name, samples) {
             <summary>Show substrate names ▾</summary>
             <div class="list"></div>
         </details>`;
+    if (name === 'Unspecified material') {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.style.marginTop = '8px';
+        button.textContent = 'Redefine properties';
+        button.onclick = () => openBatchRepairForm();
+        card.appendChild(button);
+    }
+
     const details = card.querySelector('details');
     details.addEventListener('toggle', function() {
         if (!details.open || details.dataset.loaded) return;
@@ -274,10 +296,45 @@ function renderRecent() {
     }
 }
 
+function renderSubstrateProgress({loaded, checked, total, done}) {
+    const bar = el('inventoryProgress');
+
+    if (done) {
+        bar.removeAttribute('value');
+        show('status', loaded + ' / ' + loaded +
+            ' substrates loaded · checking processing and growth history…');
+    } else {
+        const known = total !== null && total >= checked && total > 0;
+        if (known) {
+            bar.max = total;
+            bar.value = checked;
+        } else {
+            bar.removeAttribute('value');
+        }
+
+        show('status',
+            checked + (known ? ' / ' + total : '') +
+            ' matching archives checked · ' +
+            loaded + ' substrates loaded…');
+    }
+}
+
 async function refresh() {
-    el('refresh').disabled = true;
+    const button = el('refresh');
+    if (button.disabled) return;
+
+    const label = button.textContent;
+    button.disabled = true;
+    button.textContent = 'Refreshing NOMAD…';
+    button.setAttribute('aria-busy','true');
+
+    const bar = el('inventoryProgress');
+    bar.hidden = false;
+    bar.removeAttribute('value');
+
     show('error','');
-    show('status','Reading NOMAD inventory…');
+    show('status',
+        'Request sent to NOMAD · waiting for the first substrate page…');
     void loadRecent();
 
     try {
@@ -285,7 +342,10 @@ async function refresh() {
         // schemas may match the same entry, which query() deduplicates.
         const categories = Object.entries(OPERATIONS);
         const [lifecycle, results] = await Promise.all([
-            PdiSampleLifecycle.load(API, {profile:'inventory'}),
+            PdiSampleLifecycle.load(API, {
+                profile:'inventory',
+                onSubstrateProgress:renderSubstrateProgress
+            }),
             Promise.all(categories.map(([,schemas]) => archives(schemas)))
         ]);
         const catalog = new Map();
@@ -422,16 +482,142 @@ async function refresh() {
             summary.appendChild(tile);
         }
 
-        show('status',`${samples.length} substrates · ${materials.size} materials`);
+        show('status',`Refresh complete · ${samples.length} available substrates · ${materials.size} materials · ${new Date().toLocaleTimeString()}`);
 
     } catch (error) {
         show('error','Inventory incomplete: ' + error.message);
         show('status','NOMAD data could not be loaded reliably.');
         console.error(error);
     } finally {
-        el('refresh').disabled = false;
+        bar.hidden = true;
+        button.textContent = label;
+        button.removeAttribute('aria-busy');
+        button.disabled = false;
     }
 }
+
+let batchAuditGeneration=0;
+let batchAuditReports=[];
+
+function renderBatchAudit() {
+    const report=batchAuditReports[Number(el('batchAuditSelect').value)];
+    const host=el('batchAuditDetails');
+
+    host.replaceChildren();
+    if (!report) return;
+
+    const p=document.createElement('p');
+    const counts=state=>report.rows.filter(r=>r.state===state).length;
+
+    p.textContent='Declared: '+(report.expected ?? 'unknown')+
+        ' · Listed: '+report.listed+
+        ' · Correct: '+counts('linked')+
+        ' · Missing: '+counts('missing')+
+        ' · Conflicts/unavailable: '+
+            (counts('conflict')+counts('unavailable'))+
+        (report.complete
+            ? ' · Membership consistent'
+            : ' · Membership incomplete; review required');
+
+    host.appendChild(p);
+
+    const table=document.createElement('table');
+    table.innerHTML='<thead><tr><th>Child substrate</th>'+
+        '<th>Parent status</th><th>Detail</th></tr></thead><tbody></tbody>';
+
+    for (const r of report.rows) {
+        const row=table.tBodies[0].insertRow();
+
+        for (const value of [r.name,r.state,r.reason])
+            row.insertCell().textContent=value;
+    }
+
+    host.appendChild(table);
+
+    const repair = document.createElement('button');
+    repair.type = 'button';
+    repair.textContent = 'Redefine properties';
+    repair.disabled = !report.complete;
+    repair.onclick = () => openBatchRepairForm(report.batchId);
+
+    host.appendChild(repair);
+}
+
+async function openBatchAudit() {
+    const dialog=el('batchAuditDialog');
+
+    if (!dialog.open) dialog.showModal();
+
+    const generation=++batchAuditGeneration;
+    const select=el('batchAuditSelect');
+
+    batchAuditReports=[];
+    select.replaceChildren();
+    select.disabled=true;
+
+    el('batchAuditDetails').replaceChildren();
+
+    show('batchAuditStatus',
+        'Reading batch, substrate and cut archives…');
+
+    try {
+        const L=PdiSampleLifecycle;
+
+        const [batches,children,cuts]=await Promise.all([
+            L.query(API,L.BATCH,L.fields([
+                'name','lab_id','number_of_substrates','substrates'
+            ])),
+            L.query(API,L.SUBSTRATE,L.fields([
+                'name','lab_id','parent_sample'
+            ])),
+            L.query(API,L.CUT,L.fields(['children_samples']))
+        ]);
+
+        if(generation!==batchAuditGeneration) return;
+
+        batchAuditReports=L.auditBatchParents(batches,children,cuts)
+            .sort((a,b)=>a.name.localeCompare(
+                b.name,undefined,{numeric:true}));
+
+        let linked=0,missing=0,issues=0;
+
+        for(const [index,report] of batchAuditReports.entries()){
+            const n=report.rows.filter(r=>r.state==='missing').length;
+
+            linked+=report.rows.filter(r=>r.state==='linked').length;
+            missing+=n;
+            issues+=report.rows.filter(
+                r=>r.state==='conflict'||r.state==='unavailable'
+            ).length;
+
+            select.add(new Option(
+                report.name+' · '+n+' parent refs missing',
+                String(index)
+            ));
+        }
+
+        show('batchAuditStatus',
+            batchAuditReports.length+' batches · '+
+            linked+' correct links · '+
+            missing+' missing links · '+
+            issues+' conflicting/unavailable links · Read-only');
+
+        select.disabled=!batchAuditReports.length;
+
+        if(batchAuditReports.length) renderBatchAudit();
+
+    } catch(error) {
+        if(generation===batchAuditGeneration)
+            show('batchAuditStatus','Audit failed: '+error.message);
+    }
+}
+
+el('batchAudit').addEventListener('click',openBatchAudit);
+el('batchAuditSelect').addEventListener('change',renderBatchAudit);
+el('closeBatchAudit').addEventListener(
+    'click',()=>el('batchAuditDialog').close());
+el('batchAuditDialog').addEventListener(
+    'close',()=>++batchAuditGeneration);
 
 el('refresh').addEventListener('click',refresh);
 el('entryType').addEventListener('change', () => {

@@ -30,3 +30,17 @@ PDI-NOMAD-plugins/
 ## Installation
 
 This and other plugins are already loaded in the [Docker image](https://github.com/PDI-Berlin/PDI-NOMAD-Oasis-image/pkgs/container/pdi-nomad-oasis-image) built for the PDI.
+
+
+## Integrated RHEED support
+
+The RHEED parser and schema from pdi-nomad-plugin-rheed v0.3.0
+are included in the main PDI NOMAD plugin distribution.
+
+No separate installation of pdi-nomad-plugin-rheed is required.
+
+The original RHEED Python namespace is retained for archive
+compatibility.
+
+Upstream source and licensing information:
+src/pdi_nomad_plugin_rheed/UPSTREAM.md

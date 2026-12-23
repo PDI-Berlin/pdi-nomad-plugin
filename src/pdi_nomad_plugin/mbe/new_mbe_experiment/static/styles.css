@@ -770,3 +770,265 @@ button {
 #addLayerButton {
     margin-top: 10px;
 }
+
+/* Compact holder labels must never alter slot geometry. */
+.holder-disc-generic .holder-slot-name {
+    position: absolute;
+    top: 5px;
+    left: 0;
+    right: 0;
+    margin: 0;
+    font-size: 20px;
+    line-height: 22px;
+    text-align: center;
+}
+
+.holder-disc-generic .holder-slot-state {
+    position: absolute;
+    left: 2px;
+    right: 2px;
+    top: 32px;
+    font-size: 10px;
+    line-height: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-align: center;
+}
+
+.holder-assignment-overview {
+    margin-top: 16px;
+    overflow-x: auto;
+}
+
+.holder-assignment-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    text-align: left;
+}
+
+.holder-assignment-table th,
+.holder-assignment-table td {
+    padding: 8px 10px;
+    border-bottom: 1px solid #e1e5e9;
+}
+
+.holder-assignment-table th {
+    background: #f0f3f6;
+}
+
+.holder-assignment-table tbody tr {
+    cursor: pointer;
+}
+
+.holder-assignment-table tbody tr:hover,
+.holder-assignment-table .selected-position {
+    background: #e6f0fc;
+}
+
+.holder-table-position {
+    font-weight: bold;
+    min-width: 32px;
+    background: transparent;
+    border: 0;
+    color: #1976d2;
+}
+
+/* Compact holder overview and inline history */
+.holder-history-column > .treatment-history {
+    display: none !important;
+}
+
+.holder-workspace,
+.holder-history-column {
+    min-height: 0;
+    align-items: start;
+}
+
+.holder-assignment-overview {
+    width: fit-content;
+    max-width: 100%;
+    margin: 8px 0;
+    padding: 0;
+}
+
+.holder-assignment-table {
+    width: auto;
+    max-width: 100%;
+    font-size: 12px;
+    border-collapse: collapse;
+}
+
+.holder-assignment-table th,
+.holder-assignment-table td {
+    padding: 5px 8px;
+    vertical-align: middle;
+}
+
+.holder-assignment-table td:last-child {
+    max-width: 340px;
+    overflow-wrap: anywhere;
+}
+
+.holder-table-position {
+    padding: 2px 6px !important;
+    min-width: 32px;
+    min-height: 0;
+    line-height: 18px;
+}
+
+.holder-assignment-history-row > td {
+    padding: 8px !important;
+    background: #f7f9fc;
+}
+
+.holder-assignment-history-row .treatment-history {
+    min-height: 0 !important;
+    height: auto !important;
+    margin: 0;
+    padding: 6px;
+    box-shadow: none;
+    cursor: default;
+}
+
+.holder-assignment-history-row .treatment-history-list {
+    min-height: 0 !important;
+    height: auto !important;
+}
+
+/* Compact holder layout without internal scrollbars */
+.holder-history-column {
+    display: flex;
+    flex-direction: column;
+    height: auto;
+    max-height: none;
+    overflow: visible;
+    margin: 12px 0;
+    gap: 5px;
+}
+
+.right-side-position-panel,
+.right-side-position-panel > .position-controls {
+    height: auto;
+    max-height: none;
+    min-height: 0;
+    overflow: visible;
+    margin: 0;
+    padding: 5px 7px;
+    gap: 4px;
+}
+
+.right-side-position-panel button {
+    font-size: 11px;
+    padding: 4px 6px;
+    margin: 1px;
+    min-height: 0;
+    line-height: 15px;
+}
+
+.right-side-position-panel label {
+    font-size: 11px;
+    margin: 2px 0;
+}
+
+.right-side-position-panel select {
+    font-size: 12px;
+    padding: 3px 6px;
+    min-height: 25px;
+    height: auto;
+}
+
+.holder-assignment-overview {
+    width: 100%;
+    margin: 0;
+    overflow: visible;
+}
+
+.holder-assignment-table {
+    width: 100%;
+    font-size: 11px;
+}
+
+.holder-assignment-table th,
+.holder-assignment-table td {
+    padding: 2px 5px;
+    line-height: 15px;
+}
+
+.holder-table-position {
+    padding: 0 4px !important;
+    min-height: 0;
+    line-height: 16px;
+}
+
+.holder-assignment-table td:last-child {
+    overflow-wrap: anywhere;
+}
+
+.right-side-position-panel button:disabled,
+.right-side-position-panel select:disabled {
+    opacity: 0.55;
+    cursor: default;
+}
+
+.right-side-position-panel .assignment-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 3px;
+    margin: 3px 0;
+}
+
+.right-side-position-panel .assignment-buttons button {
+    font-size: 11px;
+    padding: 3px 5px;
+    margin: 0;
+    line-height: 14px;
+}
+
+.right-side-position-panel .assignment-buttons button:disabled {
+    cursor: default;
+    opacity: 0.6;
+}
+
+#openProcessingButton {
+    font-size: 11px !important;
+    padding: 3px 6px !important;
+    line-height: 15px;
+    min-height: 0;
+    height: auto;
+    margin: 0;
+}
+
+.holder-assignment-history-row .picker-heading {
+    gap: 5px;
+    margin-bottom: 4px;
+}
+
+.holder-assignment-history-row .picker-heading h3 {
+    font-size: 12px;
+    margin: 0;
+}
+
+/* Existing occupancy is outlined until explicitly edited. */
+.assignment-buttons button.current-assignment {
+    border: 1px solid #1976d2 !important;
+    background: white !important;
+    color: #1769aa;
+    box-shadow: none;
+}
+
+/* Growth Run heading uses the existing space above the disc. */
+.holder-growth-run {
+    position: absolute;
+    bottom: 100%;
+    margin-bottom: 3px;
+    left: 50%;
+    transform: translateX(-50%);
+    font-size: 15px;
+    font-weight: 700;
+    line-height: 18px;
+    white-space: nowrap;
+    pointer-events: none;
+    color: #242424;
+}

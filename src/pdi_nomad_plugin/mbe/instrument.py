@@ -52,6 +52,8 @@ from pdi_nomad_plugin.general.schema import (
     PDIMBECategory,
 )
 from pdi_nomad_plugin.utils import (
+    HOLDER_STATE_TAGS,
+    HOLDER_TAG_CANCELLED,
     HOLDER_TAG_FRESH,
     HOLDER_TAG_GROWN,
     _not_equal,
@@ -823,6 +825,16 @@ class SubstrateHolderPDI(SubstrateHolder, EntryData):
         ),
     )
 
+    def normalize(self, archive, logger):
+        # A physical holder without any event is empty (step 4). Only for this
+        # exact class: a FilledSubstrateHolderPDI is one loading, not a holder.
+        # Set before super().normalize(), which copies tags into the search index.
+        if type(self) is SubstrateHolderPDI and not any(
+            tag in HOLDER_STATE_TAGS for tag in self.tags or []
+        ):
+            self.tags = [*(self.tags or []), 'empty']
+        super().normalize(archive, logger)
+
 
 class FilledSubstrateHolderPositionPDI(FilledSubstrateHolderPosition):
     name = Quantity(
@@ -889,10 +901,11 @@ class FilledSubstrateHolderPDI(SubstrateHolderPDI, EntryData):
 
     def normalize(self, archive, logger):
         # A filled holder is FRESH until an MBE experiment grows on it
-        # (set_holder_tags then swaps the tag to GROWN). Set before
+        # (set_holder_tags then swaps the tag to GROWN) or it is emptied without
+        # growth (CANCELLED, set by the Empty entry). Set before
         # super().normalize(), which copies tags into the search index.
         tags = list(self.tags or [])
-        if HOLDER_TAG_GROWN in tags:
+        if HOLDER_TAG_GROWN in tags or HOLDER_TAG_CANCELLED in tags:
             tags = [tag for tag in tags if tag != HOLDER_TAG_FRESH]
         elif HOLDER_TAG_FRESH not in tags:
             tags.append(HOLDER_TAG_FRESH)
@@ -954,6 +967,8 @@ class FilledSubstrateHolderPDI(SubstrateHolderPDI, EntryData):
                     )[0]
             self.positions = positions_list
             for name, quantity in self.substrate_holder.m_def.all_quantities.items():
+                if name == 'tags':
+                    continue  # the physical holder's state is not the loading's
                 if not self.substrate_holder.m_is_set(quantity):
                     continue
                 if not self.m_is_set(quantity):
@@ -973,6 +988,13 @@ class FilledSubstrateHolderPDI(SubstrateHolderPDI, EntryData):
             #     self, self.substrate_holder, FilledSubstrateHolderPositionPDI, logger
             # )
 
+        # one Fill entry per loading (#128); imported here because processes
+        # imports this module
+        if archive.data is self:
+            from pdi_nomad_plugin.mbe.processes import create_fill_entry
+
+            create_fill_entry(self, archive, logger)
+
 
 class FilledSubstrateHolderPDIReference(EntityReference):
     """
@@ -987,6 +1009,25 @@ class FilledSubstrateHolderPDIReference(EntityReference):
     reference = Quantity(
         type=FilledSubstrateHolderPDI,
         description='A reference to a NOMAD `FilledSubstrateHolderPDI` entry.',
+        a_eln=ELNAnnotation(
+            component='ReferenceEditQuantity',
+        ),
+    )
+
+
+class SubstrateHolderPDIReference(EntityReference):
+    """
+    A section used for referencing the physical (empty) SubstrateHolderPDI.
+    """
+
+    m_def = Section(
+        a_eln=ELNAnnotation(
+            overview=True,
+        )
+    )
+    reference = Quantity(
+        type=SubstrateHolderPDI,
+        description='A reference to a NOMAD `SubstrateHolderPDI` entry.',
         a_eln=ELNAnnotation(
             component='ReferenceEditQuantity',
         ),

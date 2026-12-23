@@ -29,11 +29,8 @@ function nomadApiBase() {
 
 
 const experimentState = {
-    growthRunId: '',
     holder: null,
-    positions: {},
-    // UI planning data. This is not a new NOMAD metainfo quantity.
-    nominalLayers: [{composition: '', thicknessNm: '', dopant: '', notes: ''}]
+    positions: {}
 };
 
 // Layer 1 is mandatory. The unmodified ExperimentMbePDI normalizer creates it.
@@ -48,14 +45,27 @@ async function loadTreatmentHistoryEntries() {
         {type:'etching', label:'Etching', processSchema:'nomad_material_processing.general.Etching', recipeSchema:'nomad_material_processing.general.EtchingRecipe'},
         {type:'backside_coating', label:'Backside Coating', processSchema:'pdi_nomad_plugin.general.schema.BackSideCoatingPDI', recipeSchema:'pdi_nomad_plugin.general.schema.BackSideCoatingRecipePDI'}
     ];
-    const treatments = [];
-    for (const definition of definitions) {
-        const recipes = await PdiSampleLifecycle.query(nomadApiBase(), definition.recipeSchema, PdiSampleLifecycle.fields(['name','lab_id']), false);
+    const groups = await Promise.all(
+        definitions.map(async function(definition) {
+        const treatments = [];
+        const [recipes, entries] = await Promise.all([
+            PdiSampleLifecycle.query(
+                nomadApiBase(),
+                definition.recipeSchema,
+                PdiSampleLifecycle.fields(['name','lab_id']),
+                false
+            ),
+            PdiSampleLifecycle.query(
+                nomadApiBase(),
+                definition.processSchema,
+                PdiSampleLifecycle.treatmentFields,
+                false
+            )
+        ]);
         const recipeNames = new Map(recipes.map(function(recipe) {
             const d = recipe.data || {};
             return [recipe.entry_id, d.name || d.lab_id || recipe.entry_name || recipe.entry_id];
         }));
-        const entries = await PdiSampleLifecycle.query(nomadApiBase(), definition.processSchema, PdiSampleLifecycle.treatmentFields, false);
         for (const entry of entries) {
             const data = entry.data || {};
             const recipeRef = referenceValue(data.recipe);
@@ -67,8 +77,9 @@ async function loadTreatmentHistoryEntries() {
                 recipeName:recipeNames.get(recipeId) || '', data:data
             });
         }
-    }
-    return treatments;
+        return treatments;
+    }));
+    return groups.flat();
 }
 
 function treatmentReferencesSubstrate(treatment, substrateEntryId) {
@@ -896,6 +907,14 @@ async function initialiseSubstrates() {
         });
         updateSubstrateFilters();
         renderSubstrateResults();
+
+        if(experimentState.holder&&
+           holderWorkflowStatus(
+               experimentState.holder.archiveData||{}
+           )==='grown'){
+            renderHolder();
+        }
+
     } catch (error) {
         console.error(error);
         container.innerHTML = '<p class="small" style="padding:10px;">Could not load original NOMAD substrates.</p>';
@@ -1561,10 +1580,22 @@ function restoreTargetUploadSelection() {
 
 function updateEmptyHolderButton() {
     const button = document.getElementById('emptyHolderButton');
+
     if (button) {
-        button.textContent = 'Empty Holder';
+        const holder = experimentState.holder;
+        const state = holder
+            ? holderWorkflowStatus(holder.archiveData)
+            : 'unknown';
+
+        button.textContent = state === 'filled'
+            ? 'Cancel Loading'
+            : 'Empty Holder';
+
+        button.disabled = !['filled', 'grown'].includes(state);
+
         delete button.dataset.confirmEmptyId;
     }
+
     document.getElementById('cancelEmptyHolderButton')?.remove();
 }
 
@@ -2195,276 +2226,6 @@ function addTreatmentToQueue() {
 
 
 
-function validateNominalLayers() {
-    const list=experimentState.nominalLayers;
-    if (!Array.isArray(list) || !list.length) {
-        throw new Error('Layer 1 is mandatory.');
-    }
-
-    const model=window.NomadMbeDrafts;
-    return list.map((layer,index)=>{
-        const composition=String(layer.composition||'').trim();
-        try {
-            model.checkFormula(composition);
-        } catch(e) {
-            throw new Error('Layer '+(index+1)+': '+e.message);
-        }
-
-        const thickness=Number(layer.thicknessNm);
-        if (
-            !String(layer.thicknessNm??'').trim() ||
-            !Number.isFinite(thickness) || thickness<=0
-        ) {
-            throw new Error(
-                'Layer '+(index+1)+': thickness must be positive (nm).'
-            );
-        }
-
-        const dopant=String(layer.dopant||'').trim();
-        const dopantValue=String(layer.dopantValue??'').trim();
-        const dopantUnit=String(layer.dopantUnit||'');
-
-        const out={
-            number:index+1,
-            composition,
-            thicknessNm:thickness,
-            dopant,
-            dopantValue,
-            dopantUnit,
-            notes:String(layer.notes||'').trim(),
-            creation:index===0
-                ?'original-ExperimentMbePDI-normalizer'
-                :'post-normalization'
-        };
-
-        if (
-            dopantValue &&
-            (!dopant || !dopantUnit ||
-            !Number.isFinite(+dopantValue) ||
-            +dopantValue<=0)
-        ) {
-            throw new Error(
-                'Layer '+(index+1)+': invalid doping value/unit.'
-            );
-        }
-
-        // Validate chemical and doping data before saving anything.
-        model.filmData(
-            {
-                m_def:'pdi_nomad_plugin.mbe.materials.ThinFilmMbe',
-                name:'validation',
-                lab_id:'validation'
-            },
-            {
-                m_def:'nomad_material_processing.general.RectangleCuboid',
-                length:1,
-                width:1
-            },
-            out
-        );
-        return out;
-    });
-}
-
-function renderNominalLayers() {
-    const container=document.getElementById('layerStackList');
-    if (!container) return;
-    container.replaceChildren();
-
-    const presets=window.NomadMbeDrafts.PRESETS;
-    const refresh=()=>{
-        updateNominalLayerPreview();
-        updateStatePreview();
-    };
-
-    experimentState.nominalLayers.forEach((layer,index)=>{
-        const card=document.createElement('div');
-        card.className='layer-card';
-
-        const header=document.createElement('div');
-        header.className='layer-card-header';
-        const title=document.createElement('strong');
-        title.textContent='Layer '+(index+1)+
-            (index===0
-                ? ' — mandatory (PDI normalizer)'
-                : ' — optional');
-        header.appendChild(title);
-
-        if (index>0) {
-            const remove=document.createElement('button');
-            remove.type='button';
-            remove.className='secondary layer-remove-button';
-            remove.textContent='Remove';
-            remove.addEventListener('click',()=>{
-                experimentState.nominalLayers.splice(index,1);
-                renderNominalLayers();
-                refresh();
-            });
-            header.appendChild(remove);
-        }
-        card.appendChild(header);
-
-        const label=document.createElement('label');
-        label.textContent='Nominal composition / formula';
-        const select=document.createElement('select');
-
-        for (const [value,name] of [
-            ['','Choose formula'],
-            ...presets.map(x=>[x,x]),
-            ['__other__','Other — custom formula']
-        ]) {
-            const option=document.createElement('option');
-            option.value=value;
-            option.textContent=name;
-            select.appendChild(option);
-        }
-
-        const current=String(layer.composition||'').trim();
-        select.value=!current
-            ? ''
-            : presets.includes(current) && !layer.compositionOther
-                ? current
-                : '__other__';
-        label.appendChild(select);
-
-        const custom=document.createElement('input');
-        custom.type='text';
-        custom.placeholder='e.g. SrTiO3, La0.7Sr0.3MnO3';
-        custom.value=select.value==='__other__'?current:'';
-        custom.style.display=
-            select.value==='__other__'?'':'none';
-
-        const feedback=document.createElement('small');
-
-        function check() {
-            try {
-                window.NomadMbeDrafts.checkFormula(layer.composition);
-                feedback.textContent='';
-            } catch(e) {
-                feedback.textContent=e.message;
-            }
-        }
-
-        select.addEventListener('change',()=>{
-            layer.compositionOther=select.value==='__other__';
-            layer.composition=layer.compositionOther
-                ? custom.value
-                : select.value;
-            custom.style.display=layer.compositionOther?'':'none';
-            check();
-            refresh();
-        });
-
-        custom.addEventListener('input',()=>{
-            layer.composition=custom.value;
-            check();
-            refresh();
-        });
-
-        label.appendChild(custom);
-        label.appendChild(feedback);
-        card.appendChild(label);
-
-        for (const [key,text,type,placeholder] of [
-            ['thicknessNm','Nominal thickness (nm)','number','e.g. 20'],
-            ['dopant','Dopant element (optional)','text','e.g. La'],
-            ['dopantValue','Nominal dopant concentration (optional)','text','e.g. 1e19']
-        ]) {
-            const field=document.createElement('label');
-            field.textContent=text;
-            const input=document.createElement('input');
-            input.type=type;
-            input.placeholder=placeholder;
-            if (type==='number') input.step='any';
-            input.value=layer[key]??'';
-            input.addEventListener('input',()=>{
-                layer[key]=input.value;
-                refresh();
-            });
-            field.appendChild(input);
-            card.appendChild(field);
-        }
-
-        const unitLabel=document.createElement('label');
-        unitLabel.textContent='Nominal doping unit';
-        const unit=document.createElement('select');
-
-        for (const [value,text] of [
-            ['','Not specified'],
-            ['cm^-3','Nominal concentration (cm⁻³)'],
-            ['at.%','Nominal atomic fraction (at.%)'],
-            ['mol.%','Nominal molar fraction (mol.%)']
-        ]) {
-            const option=document.createElement('option');
-            option.value=value;
-            option.textContent=text;
-            unit.appendChild(option);
-        }
-
-        unit.value=layer.dopantUnit||'';
-        unit.addEventListener('change',()=>{
-            layer.dopantUnit=unit.value;
-            refresh();
-        });
-
-        unitLabel.appendChild(unit);
-        card.appendChild(unitLabel);
-
-        const notesLabel = document.createElement('label');
-        notesLabel.textContent = 'Growth notes (optional)';
-
-        const notesInput = document.createElement('input');
-        notesInput.type = 'text';
-        notesInput.value = layer.notes || '';
-        notesInput.addEventListener('input', () => {
-            layer.notes = notesInput.value;
-            refresh();
-        });
-
-        notesLabel.appendChild(notesInput);
-        card.appendChild(notesLabel);
-        container.appendChild(card);
-    });
-
-    updateNominalLayerPreview();
-}
-
-function updateNominalLayerPreview() {
-    const preview = document.getElementById('layerStackPreview');
-    if (!preview) return;
-    preview.replaceChildren();
-    experimentState.nominalLayers.forEach(function(layer, index) {
-        const row = document.createElement('div');
-        row.className = 'layer-preview-row';
-        row.textContent = 'Layer ' + (index + 1) + ': ' +
-            (layer.composition.trim() || 'composition not specified') +
-            (String(layer.thicknessNm).trim() ? ' · ' + layer.thicknessNm + ' nm' : '') +
-            (index === 0 ? ' · automatically created' : ' · post-normalization');
-        preview.appendChild(row);
-    });
-}
-
-function addNominalLayer() {
-    experimentState.nominalLayers.push({
-        composition: '', thicknessNm: '', dopant: '', notes: ''
-    });
-    renderNominalLayers();
-    updateStatePreview();
-}
-
-function updateGrowthRunId() {
-
-    experimentState.growthRunId =
-        document
-            .getElementById('growthRunId')
-            .value
-            .trim();
-
-    updateCombinedId();
-    updateStatePreview();
-}
-
-
 async function loadHolderArchive(entryId) {
 
     const response = await fetch(
@@ -2587,7 +2348,82 @@ function experimentArchiveData(filledHolderReference) {
 
 
 
+var holderSaveBusy=false;
+
+function holderUpdateUrl(suffix){
+    return nomadApiBase().replace(/\/api\/v1\/?$/,'')+
+        '/dashboards/pdi-lab/api/holder-loadout/'+suffix;
+}
+
+async function refreshHolderUpdateLock(){
+    const filled=experimentState.holder?.filledHolder;
+    if(!filled)return;
+
+    try{
+        const params=new URLSearchParams({
+            upload_id:filled.uploadId,
+            holder_entry_id:filled.entryId
+        });
+
+        const response=await fetch(
+            holderUpdateUrl('status')+'?'+params,
+            {cache:'no-store'}
+        );
+
+        if(!response.ok)throw Error('Holder status HTTP '+response.status);
+
+        const result=await response.json();
+        filled.updateLocked=result.locked!==false;
+        filled.updateLockReason=filled.updateLocked?
+            'ELN reserved':'';
+    }catch(error){
+        filled.updateLocked=true;
+        filled.updateLockReason='Verification failed: '+error.message;
+    }
+}
+
+function updateHolderSaveButton(){
+    const button=document.getElementById('saveFilledHolderButton');
+    if(!button)return;
+
+    const holder=experimentState.holder;
+    const state=holderWorkflowStatus(holder?.archiveData||{});
+
+    button.textContent='Save Filled Holder';
+
+    if(!holder||holderSaveBusy){
+        button.disabled=true;
+        return;
+    }
+
+    button.title='';
+
+    if(holderLoadoutLocked()){
+        const reason=holder.filledHolder?.updateLockReason;
+        button.textContent=state==='grown'?
+            'Grown · Locked':
+            reason==='ELN reserved'?
+                'ELN reserved':
+                'Verification failed';
+
+        button.title=reason||'Grown holder cannot be modified';
+        button.disabled=true;
+        return;
+    }
+
+    if(state==='filled'){
+        button.textContent=experimentState.currentFilledDirty?
+            'Update Filled Holder':'Saved';
+
+        button.disabled=!experimentState.currentFilledDirty;
+        return;
+    }
+
+    button.disabled=state!=='empty';
+}
+
 function updateStatePreview() {
+    updateHolderSaveButton();
 
     document.getElementById(
         'statePreview'
@@ -2690,7 +2526,10 @@ async function queryEntriesBySchema(schema, pageSize, include, options) {
                 body: JSON.stringify({
                     owner: 'visible',
                     query: {
-                        'section_defs.definition_qualified_name': schema
+                        'section_defs.definition_qualified_name': schema,
+                        ...(options?.entryIds ? {
+                            entry_id: {any: options.entryIds}
+                        } : {})
                     },
                     pagination: pagination,
                     required: required
@@ -2825,17 +2664,16 @@ function filledPhysicalReference(data) {
 
 
 function holderWorkflowStatus(data) {
-    const tags = Array.isArray(data && data.tags) ? data.tags : [];
-    const empty = tags.includes('empty');
-    const filled = tags.includes('filled');
-    const grown = tags.includes('grown');
-    const legacy = tags.includes('ungrown');
+    return window.NomadMbeLifecycleWrite
+        .holderWorkflowStatus(data);
+}
 
-    if (legacy || (empty && (filled || grown)) ||
-        (grown && !filled) || (!empty && !filled)) {
-        return 'unknown';
-    }
-    return empty ? 'empty' : (grown ? 'grown' : 'filled');
+function holderLifecycleClient() {
+    return window.NomadMbeLifecycleWrite.createClient({
+        fetch: fetch.bind(window),
+        nomadApiBase,
+        PdiSampleLifecycle
+    });
 }
 
 
@@ -2932,8 +2770,55 @@ function canonicalPhysicalHolders(
 }
 
 
-async function loadHolderCatalogV2() {
-    const [holdersRaw, filledRaw] =
+async function loadHolderCatalogDetails(schema, entries) {
+    const ids = [...new Set(entries.map(
+        entry => entry.entry_id
+    ))];
+
+    const byId = new Map();
+
+    for (let i = 0; i < ids.length; i += 100) {
+        const batch = ids.slice(i, i + 100);
+        const rows = await queryEntriesBySchema(
+            schema,
+            100,
+            [
+                'entry_id',
+                'upload_id',
+                'entry_name',
+                'data',
+                'mainfile',
+                'published'
+            ],
+            {entryIds: batch}
+        );
+
+        for (const row of rows) {
+            if (!batch.includes(row.entry_id) ||
+                byId.has(row.entry_id)) {
+                throw new Error(
+                    'Unexpected holder archive identity'
+                );
+            }
+            byId.set(row.entry_id, row);
+        }
+    }
+
+    return ids.map(id => {
+        const entry = byId.get(id);
+        if (!entry || !entry.data) {
+            throw new Error(
+                'Holder archive unavailable: ' + id
+            );
+        }
+        return entry;
+    });
+}
+
+async function loadHolderCatalogV2(onProgress = () => {}) {
+    onProgress('Loading holder and loadout index from NOMAD...');
+
+    const [holdersRaw, filledRaw, experiments] =
         await Promise.all([
             queryEntriesBySchema(
                 'pdi_nomad_plugin.mbe.instrument.SubstrateHolderPDI',
@@ -2942,7 +2827,8 @@ async function loadHolderCatalogV2() {
                     'entry_id',
                     'upload_id',
                     'entry_name',
-                    'data',
+                    'data.m_def',
+                    'data.substrate_holder',
                     'mainfile',
                     'published'
                 ]
@@ -2954,15 +2840,19 @@ async function loadHolderCatalogV2() {
                     'entry_id',
                     'upload_id',
                     'entry_name',
-                    'data',
+                    'data.m_def',
+                    'data.substrate_holder',
+                    'data.datetime',
+                    'data.lab_id',
+                    'data.name',
+                    'data.tags',
                     'mainfile',
                     'published'
                 ]
-            )
+            ),
+            queryExperimentHolderReferences()
         ]);
-
-    const experiments = await queryExperimentHolderReferences();
-    const physicalCandidates =
+    const physicalHeaders =
         holdersRaw.filter(
             function(entry) {
                 const data =
@@ -3047,6 +2937,72 @@ async function loadHolderCatalogV2() {
     /*
      * One physical holder per logical lab_id.
      */
+    const physicalIds = new Set(
+        physicalHeaders.map(entry => entry.entry_id)
+    );
+
+    const currentHeaders = Array.from(
+        currentByPhysical.entries()
+    ).filter(
+        ([id]) => physicalIds.has(id)
+    ).map(
+        ([id, entry]) => entry
+    );
+
+    onProgress(
+        physicalHeaders.length + ' physical holder entries, ' +
+        filled.length + ' recorded loadouts. Loading ' +
+        currentHeaders.length + ' current loadout archives...'
+    );
+
+    const [physicalCandidates, currentDetails] =
+        await Promise.all([
+            loadHolderCatalogDetails(
+                'pdi_nomad_plugin.mbe.instrument.SubstrateHolderPDI',
+                physicalHeaders
+            ),
+            loadHolderCatalogDetails(
+                'pdi_nomad_plugin.mbe.instrument.FilledSubstrateHolderPDI',
+                currentHeaders
+            )
+        ]);
+
+    const detailsById = new Map(
+        currentDetails.map(entry =>
+            [entry.entry_id, entry]
+        )
+    );
+
+    for (const physical of physicalCandidates) {
+        if (physical.data.m_def ===
+            'pdi_nomad_plugin.mbe.instrument.FilledSubstrateHolderPDI' ||
+            physical.data.substrate_holder) {
+            throw new Error(
+                'Physical holder identity changed during loading'
+            );
+        }
+    }
+
+    for (const [physicalId, header] of currentByPhysical) {
+        if (!physicalIds.has(physicalId)) continue;
+
+        const detail = detailsById.get(header.entry_id);
+
+        if (!detail ||
+            detail.upload_id !== header.upload_id ||
+            entryIdFromReference(
+                filledPhysicalReference(detail.data)
+            ) !== physicalId ||
+            filledHolderTimestamp(detail) !==
+                filledHolderTimestamp(header)) {
+            throw new Error(
+                'Holder loadout changed during loading. Refresh NOMAD.'
+            );
+        }
+
+        currentByPhysical.set(physicalId, detail);
+    }
+
     const holders =
         canonicalPhysicalHolders(
             physicalCandidates,
@@ -3095,7 +3051,9 @@ async function loadHolderCatalogV2() {
         // Retained for read-only catalog compatibility.
         empty: holders,
 
-        filled: filled,
+        filled: filled.map(entry =>
+            detailsById.get(entry.entry_id) || entry
+        ),
         experiments: experiments,
         current: current,
         currentByPhysical:
@@ -3160,10 +3118,12 @@ async function initialiseHolderSelect() {
     }
 
     try {
-        const catalog =
-            await loadHolderCatalogV2();
-
-        await loadInsertCatalogV2();
+        const [catalog] = await Promise.all([
+            loadHolderCatalogV2(function(message) {
+                if (status) status.textContent = message;
+            }),
+            loadInsertCatalogV2()
+        ]);
 
         select.innerHTML =
             '<option value="">Select holder...</option>';
@@ -3428,7 +3388,9 @@ async function restoreFilledPositionUsage(archive, filledEntryId, physicalEntryI
         positions.map(p => p.name + '=' +
             (p.position_usage || 'unspecified')).join(', '));
 
-    return Object.assign({}, processed, {positions});
+    const restored = Object.assign({}, processed, {positions});
+    restored.rawPositions = rawPositions;
+    return restored;
 }
 
 function applyFilledOverlay(filledData) {
@@ -3553,6 +3515,7 @@ async function selectHolder() {
                 filledArchive.metadata || {};
 
             filledHolder = {
+                rawPositions: filledData.rawPositions,
                 entryId:
                     filledEntryId,
 
@@ -3639,12 +3602,30 @@ async function selectHolder() {
 
         experimentState.activePositionName =
             null;
+        experimentState.assignmentEditPosition = null;
+
 
         experimentState.currentFilledDirty =
             false;
 
-        experimentState.experimentSaved =
-            false;
+        // Resolve growth identity before displaying a grown holder.
+        if(workflowStatus==='grown'&&!holderGrowthRun()){
+            try{
+                sampleLifecycle=await PdiSampleLifecycle.load(
+                    nomadApiBase()
+                );
+            }catch(error){
+                console.error('Could not resolve growth run:',error);
+            }
+        }
+
+
+        if(experimentState.holder.filledHolder &&
+           workflowStatus==='filled'){
+            await refreshHolderUpdateLock();
+        }
+
+
 
         document
             .getElementById(
@@ -3669,7 +3650,6 @@ async function selectHolder() {
             .style.display =
             'none';
 
-        updateCombinedId();
         updateStatePreview();
 
     } catch (error) {
@@ -4023,6 +4003,197 @@ function substrateFitsPosition(substrate, position) {
 }
 
 
+
+function holderGrowthRun(){
+    const holder=experimentState.holder;
+
+    if(!holder||
+       holderWorkflowStatus(holder.archiveData||{})!=='grown'){
+        return null;
+    }
+
+    const filledId=holder.filledHolder?.entryId;
+    if(!filledId)return null;
+
+    const matches=(sampleLifecycle?.experiments||[]).filter(
+        exp=>PdiSampleLifecycle.refId(
+            exp.data?.substrate_holder
+        )===filledId
+    );
+
+    if(matches.length!==1)return null;
+
+    const experiment=matches[0];
+
+    const run=[
+        experiment.data?.lab_id,
+        experiment.data?.name,
+        experiment.entry_name
+    ].find(value=>typeof value==='string'&&/^m[0-9]+$/i.test(value));
+
+    return run?{run,experiment}:null;
+}
+
+function grownSampleLabel(growth,positionName){
+    if(!growth)return null;
+
+    const expected=growth.run+'_'+positionName;
+
+    const outputs=(growth.experiment.data?.samples||[])
+        .map(PdiSampleLifecycle.refId)
+        .map(id=>sampleLifecycle.byId.get(id))
+        .filter(Boolean);
+
+    const matches=outputs.filter(entry=>
+        [entry.data?.lab_id,entry.data?.name,entry.entry_name]
+        .some(value=>String(value||'').toLowerCase()===
+            expected.toLowerCase())
+    );
+
+    return matches.length===1?expected:null;
+}
+
+function holderSlotLabel(position,positionName,growth) {
+    const usage=position.position_usage;
+
+    if(!usage)return 'Empty';
+    if(usage==='si_dummy'||usage==='sapphire_dummy')return 'Dummy';
+    if(!position.substrate)return 'Empty';
+
+    const grownLabel=grownSampleLabel(growth,positionName);
+    if(grownLabel)return grownLabel;
+
+
+    const formula=String(
+        position.substrate.formula||
+        position.substrate.material||''
+    ).trim();
+
+    const compact=formula.replace(/\s+/g,'')
+        .replace(/[₀-₉]/g,c=>'₀₁₂₃₄₅₆₇₈₉'.indexOf(c));
+
+    const aliases={
+        SrTiO3:'STO',
+        GdScO3:'GSO',
+        DyScO3:'DSO',
+        BaSnO3:'BSO',
+        LaInO3:'LIO',
+        NdLaLuScO3:'NLLSO'
+    };
+
+    if(aliases[compact])return aliases[compact];
+
+    const symbols=compact.match(/[A-Z][a-z]?/g)||[];
+
+    if([...new Set(symbols)].sort().join(',')==='La,Lu,Nd,O,Sc')
+        return 'NLLSO';
+
+    if([...new Set(symbols)].sort().join(',')==='O,Y,Zr')
+        return 'YSZ';
+
+    return compact||(growth?'':'Sample');
+}
+
+let expandedHolderHistory=null;
+
+function renderHolderOverview(grid,names) {
+    const workspace=grid.closest('.holder-workspace');
+    if(!workspace)return;
+
+    const host=document.createElement('div');
+    host.id='holderAssignmentOverview';
+    host.className='holder-assignment-overview';
+
+    const table=document.createElement('table');
+    table.className='holder-assignment-table';
+
+    const head=table.createTHead().insertRow();
+
+    for(const title of [
+        'Position','Material','Orientation','Substrate ID'
+    ]){
+        const th=document.createElement('th');
+        th.textContent=title;
+        head.appendChild(th);
+    }
+
+    const body=table.createTBody();
+
+    for(const name of [...names].sort()){
+        const p=experimentState.positions[name];
+        const substrate=p.substrate;
+        const row=body.insertRow();
+
+        row.classList.toggle(
+            'selected-position',
+            experimentState.activePositionName===name
+        );
+
+        const cell=row.insertCell();
+        const button=document.createElement('button');
+        button.type='button';
+        button.className='holder-table-position';
+        button.textContent=name;
+        button.setAttribute('aria-pressed',
+            String(experimentState.activePositionName===name));
+        cell.appendChild(button);
+
+        let material='—';
+
+        if(p.position_usage==='si_dummy')material='Si dummy';
+        else if(p.position_usage==='sapphire_dummy')
+            material='Al₂O₃ dummy';
+        else if(substrate)
+            material=substrate.formula||substrate.material||'—';
+
+        row.insertCell().textContent=material;
+        row.insertCell().textContent=substrate?.orientation||'—';
+
+        const id=row.insertCell();
+        id.textContent=substrate?.labId||substrate?.entryName||'—';
+        id.title=id.textContent;
+
+        const key=experimentState.holder.entryId+':'+name;
+        const hasHistory=!!substrate;
+        const opened=hasHistory&&
+            expandedHolderHistory===key&&
+            experimentState.activePositionName===name;
+
+        if(hasHistory){
+            button.textContent=name+(opened?' ▾':' ▸');
+            button.setAttribute('aria-expanded',String(opened));
+        }
+
+        row.onclick=()=>{
+            expandedHolderHistory=
+                hasHistory&&!opened?key:null;
+            selectHolderPosition(name);
+        };
+
+        if(opened){
+            const detail=body.insertRow();
+            detail.className='holder-assignment-history-row';
+
+            const content=detail.insertCell();
+            content.colSpan=4;
+
+            const history=document
+                .getElementById('treatmentHistory')
+                ?.closest('.treatment-history');
+
+            if(history){
+                content.appendChild(history);
+                history.hidden=false;
+            }
+        }
+    }
+
+    host.appendChild(table);
+    workspace.querySelector(
+        '.holder-history-column'
+    ).appendChild(host);
+}
+
 function positionDisplayState(position) {
     if (!position.position_usage) return 'empty';
     if (position.position_usage === 'substrate') {
@@ -4036,37 +4207,81 @@ function positionDisplayState(position) {
 }
 
 
+function holderHasSavedLoadout(){
+    return ['filled','grown'].includes(
+        holderWorkflowStatus(experimentState.holder?.archiveData||{})
+    );
+}
+
 function selectHolderPosition(positionName) {
-    const position = experimentState.positions[positionName];
-    if (!position) return;
+    const position=experimentState.positions[positionName];
+    if(!position)return;
 
-    // Selecting an empty slot opens the substrate picker directly.
-    // No physical occupancy is created until a substrate is assigned.
-    if (position.position_usage === null ||
-        position.position_usage === undefined) {
-        position.position_usage = 'substrate';
+    const loaded=holderHasSavedLoadout();
+
+    experimentState.activePositionName=positionName;
+    experimentState.assignmentEditPosition=loaded?null:positionName;
+
+    if(!loaded&&!holderLoadoutLocked()&&!position.position_usage){
+        position.position_usage='substrate';
     }
 
-    experimentState.activePositionName = positionName;
     renderHolder();
-    const picker = document.getElementById('substratePicker');
-    const label = document.getElementById('activePositionLabel');
-    if (label) label.textContent = 'Active holder position: ' + positionName;
-    picker.style.display = position.position_usage === 'substrate' ? 'block' : 'none';
-    if (position.position_usage === 'substrate') {
-        renderSubstrateResults();
-    }
+
+    const picker=document.getElementById('substratePicker');
+    const label=document.getElementById('activePositionLabel');
+
+    if(label)label.textContent='Active holder position: '+positionName;
+
+    const choosing=!loaded&&!holderLoadoutLocked()&&
+        position.position_usage==='substrate';
+
+    picker.style.display=choosing?'block':'none';
+
+    if(choosing)renderSubstrateResults();
+
     renderTreatmentHistory();
     updateProcessingButtonV2();
 }
 
 
+function holderLoadoutLocked() {
+    const holder=experimentState.holder;
+    if(holder?.filledHolder?.updateLocked &&
+       holderWorkflowStatus(holder.archiveData||{})==='filled'){
+        return true;
+    }
+
+    const id=experimentState.holder?.entryId;
+    const physical=holderCatalogState?.holders?.find(
+        h=>h.entry_id===id
+    );
+    return !!physical&&
+        holderWorkflowStatus(physical.data||{})==='grown';
+}
+
 function renderHolder() {
+    // Preserve the history panel before rebuilding the table.
+    const historyPanel=document
+        .getElementById('treatmentHistory')
+        ?.closest('.treatment-history');
+
+    const historyHome=document.querySelector(
+        '.holder-history-column'
+    );
+
+    if(historyPanel&&historyHome){
+        historyHome.appendChild(historyPanel);
+        historyPanel.hidden=true;
+    }
+
     const grid = document.getElementById('holderGrid');
 
     const positionControlsPanel =
         document.getElementById('positionControlsPanel');
     grid.innerHTML = '';
+
+    document.getElementById('holderAssignmentOverview')?.remove();
 
     if (positionControlsPanel) {
         positionControlsPanel.innerHTML = '';
@@ -4074,6 +4289,13 @@ function renderHolder() {
     if (!experimentState.holder) return;
 
     const names = Object.keys(experimentState.positions);
+
+    if(names.length &&
+       !names.includes(experimentState.activePositionName)){
+        experimentState.activePositionName=
+            names.includes('A')?'A':names[0];
+    }
+
     if (!names.length) {
         grid.innerHTML = '<div class="warning">This physical holder has no positions in NOMAD.</div>';
         return;
@@ -4081,6 +4303,16 @@ function renderHolder() {
 
     const disc = document.createElement('div');
     disc.className = 'holder-disc holder-disc-generic';
+
+    const growth=holderGrowthRun();
+
+    if(growth){
+        const heading=document.createElement('span');
+        heading.className='holder-growth-run';
+        heading.textContent=growth.run;
+        disc.appendChild(heading);
+    }
+
     const coords = names.map(function(name) {
         return {name: name, coord: positionCoordinates(experimentState.positions[name])};
     });
@@ -4094,6 +4326,7 @@ function renderHolder() {
         const position = experimentState.positions[item.name];
         const slot = document.createElement('button');
         slot.type = 'button';
+        slot.title=item.name+' · '+positionDisplayState(position);
         slot.className = 'holder-slot generic-slot';
         if (position.position_usage) slot.classList.add('active');
         if (position.position_usage && position.position_usage !== 'substrate') slot.classList.add('si-dummy');
@@ -4102,7 +4335,7 @@ function renderHolder() {
         slot.style.top = (50 + 36 * item.coord.y / maxRadius) + '%';
         slot.innerHTML =
             '<span class="holder-slot-name">' + escapeHtml(item.name) + '</span>' +
-            '<span class="holder-slot-state">' + escapeHtml(positionDisplayState(position)) + '</span>';
+            '<span class="holder-slot-state">' + escapeHtml(holderSlotLabel(position,item.name,growth)) + '</span>';
 
         if (position.insertReduction) {
             const inner = substrateFootprint(position.insertReduction.innerGeometry);
@@ -4133,6 +4366,7 @@ function renderHolder() {
     });
 
     grid.appendChild(disc);
+    renderHolderOverview(grid,names);
 
     if (!experimentState.activePositionName || !experimentState.positions[experimentState.activePositionName]) {
         const help = document.createElement('p');
@@ -4162,8 +4396,15 @@ function renderHolder() {
         button.type = 'button';
         const active = position.position_usage === 'substrate' ?
             (position.sampleType || position.substrate?.sampleType || 'substrate') : position.position_usage;
-        button.className = item.value === active ? 'primary' : 'secondary';
+        const editing=
+            experimentState.assignmentEditPosition===positionName;
+
+        button.className=item.value===active?
+            (!holderHasSavedLoadout()||editing?
+                'primary':'secondary current-assignment'):
+            'secondary';
         button.textContent = item.label;
+        button.disabled = holderLoadoutLocked();
         button.addEventListener('click', function() { setPositionUsage(positionName, item.value); });
         row.appendChild(button);
     });
@@ -4171,9 +4412,9 @@ function renderHolder() {
 
     // Existing original PDI InsertReductionPDI archives only.
     const insertLabel = document.createElement('label');
-    insertLabel.textContent = 'Insert (original PDI archive)';
+    insertLabel.textContent = 'Insert';
     insertLabel.style.display = 'block';
-    insertLabel.style.marginTop = '12px';
+    insertLabel.style.marginTop = '3px';
 
     const insertSelect = document.createElement('select');
     insertSelect.setAttribute('aria-label', 'Insert for position ' + positionName);
@@ -4235,6 +4476,7 @@ function renderHolder() {
     }
 
     insertSelect.value = currentInsertId;
+    insertSelect.disabled = holderLoadoutLocked();
 
     insertSelect.addEventListener('change', function() {
         const next = insertCatalogState.find(
@@ -4300,31 +4542,44 @@ function renderHolder() {
 
 
 function setPositionUsage(positionName, usage) {
-    const position = experimentState.positions[positionName];
-    if (!position) return;
-    const isStack = ['thin_film_stack', 'growth_sample'].includes(usage);
-    const sampleType = isStack ? usage : 'substrate';
-    if (isStack) usage = 'substrate';
-    if (position.substrate && position.substrate.sampleType !== sampleType) {
-        position.substrate = null;
-        position.pendingTreatments = [];
+    if(holderLoadoutLocked())return;
+
+    const position=experimentState.positions[positionName];
+    if(!position)return;
+
+    const previous=position.position_usage==='substrate'?
+        (position.sampleType||position.substrate?.sampleType||'substrate'):
+        (position.position_usage||null);
+
+    experimentState.activePositionName=positionName;
+    experimentState.assignmentEditPosition=positionName;
+
+    // Selecting the existing category activates editing,
+    // but does not remove the current substrate or mark it dirty.
+    if(previous!==usage){
+        const isStack=['thin_film_stack','growth_sample'].includes(usage);
+
+        position.sampleType=isStack?usage:'substrate';
+        position.position_usage=isStack?'substrate':usage;
+        position.substrate=null;
+        position.pendingTreatments=[];
+
+        experimentState.currentFilledDirty=true;
     }
-    position.sampleType = sampleType;
-    position.position_usage = usage;
-    if (usage !== 'substrate') {
-        position.substrate = null;
-        position.pendingTreatments = [];
-    }
-    experimentState.activePositionName = positionName;
-    experimentState.currentFilledDirty = true;
-    const picker = document.getElementById('substratePicker');
-    const label = document.getElementById('activePositionLabel');
-    if (label) label.textContent = 'Active holder position: ' + positionName;
-    picker.style.display = usage === 'substrate' ? 'block' : 'none';
+
+    const picker=document.getElementById('substratePicker');
+    const label=document.getElementById('activePositionLabel');
+
+    if(label)label.textContent='Active holder position: '+positionName;
+
+    const choosing=position.position_usage==='substrate';
+
+    picker.style.display=choosing?'block':'none';
+
     renderHolder();
-    if (usage === 'substrate') {
-        renderSubstrateResults();
-    }
+
+    if(choosing)renderSubstrateResults();
+
     renderTreatmentHistory();
     updateProcessingButtonV2();
     updateStatePreview();
@@ -4333,6 +4588,7 @@ function setPositionUsage(positionName, usage) {
 
 const selectSubstrateOriginal = selectSubstrate;
 selectSubstrate = function(substrate) {
+    if(holderLoadoutLocked())return;
     if (!substrate || substrateHasBeenCut(substrate)) {
         window.alert(
             'This substrate has been cut into child samples and is no longer physically available.'
@@ -4629,108 +4885,18 @@ function loadoutTimestamp() {
 
 async function setPhysicalHolderWorkflowStatus(nextStatus) {
     const holder = experimentState.holder;
-    if (!holder || !holder.entryId || !holder.archiveData) {
-        throw new Error('Select a physical substrate holder first.');
-    }
 
-    const allowed = {
-        unknown: ['empty', 'filled'],
-        empty: ['filled'],
-        filled: ['grown', 'empty'],
-        grown: ['empty']
-    };
-
-    const writer = newMbeWriter();
-    const before = await writer.getArchive(holder.entryId);
-
-    if (before.data.m_def !==
-        'pdi_nomad_plugin.mbe.instrument.SubstrateHolderPDI') {
-        throw new Error('Selected entry is not a physical SubstrateHolderPDI.');
-    }
-
-    if (before.metadata && before.metadata.published === true) {
-        throw new Error('Published physical holder is read-only.');
-    }
-
-    const currentStatus = holderWorkflowStatus(before.data);
-
-    if (currentStatus === nextStatus) return;
-
-    if (!(allowed[currentStatus] || []).includes(nextStatus)) {
-        throw new Error(
-            'Invalid holder transition: ' +
-            currentStatus + ' -> ' + nextStatus
+    const verified = await holderLifecycleClient()
+        .setPhysicalHolderWorkflowStatus(
+            holder,
+            nextStatus,
+            newMbeWriter()
         );
-    }
 
-    const snapshot = tags => JSON.stringify(
-        [...new Set(
-            (Array.isArray(tags) ? tags : [])
-                .filter(tag => typeof tag === 'string')
-        )].sort()
-    );
+    syncPhysicalHolderStatus(holder, verified, nextStatus);
+}
 
-    if (snapshot(before.data.tags) !==
-        snapshot(holder.archiveData.tags)) {
-        throw new Error(
-            'Physical holder tags changed in NOMAD. Reload before updating.'
-        );
-    }
-
-    const states = new Set(['empty', 'filled', 'grown', 'ungrown']);
-    const preserved = (Array.isArray(before.data.tags)
-        ? before.data.tags : [])
-        .filter(tag => !states.has(tag));
-
-    const workflowTags = nextStatus === 'empty'
-        ? ['empty']
-        : nextStatus === 'grown'
-            ? ['filled', 'grown']
-            : ['filled'];
-
-    const nextTags = [...new Set([...preserved, ...workflowTags])];
-
-    const response = await fetch(
-        nomadApiBase() + '/entries/' +
-        encodeURIComponent(holder.entryId) + '/edit',
-        {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
-                changes: [{
-                    path: 'data/tags',
-                    action: 'upsert',
-                    new_value: nextTags
-                }]
-            })
-        }
-    );
-
-    if (!response.ok) {
-        throw new Error(
-            'Physical holder tag update failed: HTTP ' +
-            response.status
-        );
-    }
-
-    // Verify the persisted status, not just the HTTP response.
-    let verified = null;
-    for (let attempt = 0; attempt < 10; attempt++) {
-        const after = await writer.getArchive(holder.entryId);
-        if (snapshot(after.data.tags) === snapshot(nextTags)) {
-            verified = after;
-            break;
-        }
-        await new Promise(resolve => setTimeout(resolve, 500));
-    }
-
-    if (!verified) {
-        throw new Error(
-            'Tag update was accepted but could not be verified. ' +
-            'Reload NOMAD before retrying.'
-        );
-    }
-
+function syncPhysicalHolderStatus(holder, verified, nextStatus) {
     holder.archiveData = verified.data;
     holder.workflowStatus = nextStatus;
 
@@ -4790,17 +4956,64 @@ function currentLoadoutFingerprint() {
     });
 }
 
-async function saveFilledHolderToNomad() {
+async function saveFilledHolderToNomad(...args) {
+    return window.PdiWriteFeedback.run(
+        'holder-save',
+        'Saving holder to NOMAD',
+        ()=>saveFilledHolderToNomadImpl(...args),
+        document.getElementById('saveFilledHolderButton')
+    );
+}
+
+async function saveFilledHolderToNomadImpl() {
     const button = document.getElementById('saveFilledHolderButton');
     const status = document.getElementById('filledHolderSaveStatus');
+    if(holderSaveBusy)return;
+    holderSaveBusy=true;
     if (button) button.disabled = true;
     try {
-        const uploadId = selectedWritableUpload();
-        if (experimentState.savedExperiment) {
-            throw new Error('Experiment already created. Start a new experiment for a new holder loadout.');
-        }
+
         // Refresh NOMAD occupancy before creating a new Filled Holder.
-        await loadHolderCatalogV2();
+        const freshHolderCatalog=await loadHolderCatalogV2();
+
+        const physical=freshHolderCatalog.holders.find(
+            h=>h.entry_id===experimentState.holder?.entryId
+        );
+
+        if(!physical){
+            throw new Error('Current physical holder could not be verified.');
+        }
+
+        const freshPhysicalState=holderWorkflowStatus(physical.data||{});
+
+        if(!['empty','filled'].includes(freshPhysicalState)){
+            throw new Error(
+                'Holder cannot be modified: '+freshPhysicalState
+            );
+        }
+
+        const existingFilled=freshPhysicalState==='filled'?
+            experimentState.holder.filledHolder:null;
+
+        if(freshPhysicalState==='filled'){
+            const current=freshHolderCatalog.currentByPhysical.get(
+                physical.entry_id
+            );
+
+            if(!existingFilled||
+               current?.entry_id!==existingFilled.entryId||
+               !Array.isArray(existingFilled.rawPositions)){
+                throw Error('Reload current Filled Holder before updating.');
+            }
+
+            if(existingFilled.updateLocked){
+                throw Error('Holder is locked by an ELN or access restriction.');
+            }
+        }
+
+        const uploadId=existingFilled?
+            existingFilled.uploadId:selectedWritableUpload();
+
         const freshSamples = await PdiSampleLifecycle.load(nomadApiBase());
         sampleLifecycle = freshSamples;
         assertUniqueHolderAssignments();
@@ -4826,10 +5039,8 @@ async function saveFilledHolderToNomad() {
 
         // Do not create another historical Filled Holder for a holder
         // that is already physically occupied or has an unknown state.
-        const physicalState = holderWorkflowStatus(
-            experimentState.holder.archiveData
-        );
-        if (physicalState !== 'empty') {
+        const physicalState = freshPhysicalState;
+        if (physicalState !== 'empty' && !existingFilled) {
             throw new Error(
                 'Physical holder status is ' + physicalState +
                 '. Confirm it is empty before creating a new Filled Holder.'
@@ -4839,12 +5050,63 @@ async function saveFilledHolderToNomad() {
         // Build only from unchanged original PDI classes. A temporary ID is used
         // exclusively for constructing the filled section, never saved to NOMAD.
         const draftState = Object.assign({}, experimentState, {
-            growthRunId: experimentState.growthRunId || '_holder_only'
+            growthRunId: '_holder_only'
         });
         const draft = window.NomadMbeDrafts.build(
             draftState, [{}], nomadArchiveReference, xyForFilledHolderPosition
         );
         const data = Object.assign({}, draft.original_sections.filled_holder);
+
+        if(existingFilled){
+            status.textContent='Updating Filled Holder in NOMAD...';
+
+            const response=await fetch(holderUpdateUrl('update'),{
+                method:'POST',
+                headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({
+                    upload_id:uploadId,
+                    holder_entry_id:existingFilled.entryId,
+                    expected_positions:existingFilled.rawPositions,
+                    positions:data.positions
+                })
+            });
+
+            const result=await response.json();
+
+            if(!response.ok){
+                throw Error(result.detail||'Holder update failed');
+            }
+
+            if(result.entry_id!==existingFilled.entryId||
+               result.upload_id!==uploadId||
+               !Array.isArray(result.positions)){
+                throw Error('Holder update identity could not be verified.');
+            }
+
+            existingFilled.rawPositions=result.positions;
+            experimentState.currentFilledDirty=false;
+            experimentState.savedFilledHolder={
+                entryId:existingFilled.entryId,
+                uploadId,
+                filename:result.filename,
+                fingerprint
+            };
+
+            status.textContent=result.updated?
+                'Filled Holder updated and verified.':
+                'Filled Holder unchanged.';
+
+            updateStatePreview();
+
+            try{
+                await refreshSubstrateData();
+            }catch(error){
+                console.error('Holder saved; catalog refresh pending',error);
+            }
+
+            return;
+        }
+
         const tag = experimentSafePart(experimentState.holder.id || 'holder');
         const stamp = Date.now().toString() + '_' +
             Math.random().toString(36).slice(2, 8);
@@ -4864,7 +5126,7 @@ async function saveFilledHolderToNomad() {
 
         // Filled Holder retains the physical holder identity.
         // Workflow status is stored exclusively in the existing tags.
-        const reservedTags = new Set(['empty', 'ungrown', 'filled', 'grown']);
+        const reservedTags = new Set(window.NomadMbeLifecycleWrite.HOLDER_STATE_TAGS);
         data.tags = [
             ...new Set([
                 ...(Array.isArray(data.tags) ? data.tags : [])
@@ -4903,6 +5165,15 @@ async function saveFilledHolderToNomad() {
 
         experimentState.savedFilledHolder =
             Object.assign({}, saved, {fingerprint});
+
+        experimentState.holder.filledHolder={
+            entryId:saved.entryId,
+            uploadId:saved.uploadId,
+            mainfile:filename,
+            rawPositions:JSON.parse(JSON.stringify(data.positions)),
+            updateLocked:false
+        };
+
         experimentState.currentFilledDirty = false;
 
         try {
@@ -4958,7 +5229,8 @@ async function saveFilledHolderToNomad() {
     } catch (error) {
         status.textContent = 'Filled holder save failed: ' + error.message;
     } finally {
-        if (button) button.disabled = false;
+        holderSaveBusy=false;
+        updateHolderSaveButton();
     }
 }
 
@@ -5107,80 +5379,12 @@ async function preserveProcessingHistory(records, writer) {
 
 
 async function markFilledHolderGrownInNomad(filled, writer) {
-    if (!filled || !filled.entryId || !experimentState.holder) {
-        throw new Error('Missing filled or physical holder reference.');
-    }
-
-    const before = await writer.getArchive(filled.entryId);
-    if (before.data.m_def !==
-        'pdi_nomad_plugin.mbe.instrument.FilledSubstrateHolderPDI') {
-        throw new Error('Unexpected Filled Holder schema.');
-    }
-
-    if (entryIdFromReference(filledPhysicalReference(before.data)) !==
-        experimentState.holder.entryId) {
-        throw new Error('Filled Holder physical reference mismatch.');
-    }
-
-    if (before.metadata && before.metadata.published === true) {
-        throw new Error('Filled Holder archive is published/read-only.');
-    }
-
-    const reserved = new Set(['empty', 'ungrown', 'filled', 'grown']);
-    const existing = Array.isArray(before.data.tags)
-        ? before.data.tags : [];
-
-    const target = [
-        ...new Set([
-            ...existing.filter(t => !reserved.has(t)),
-            'filled',
-            'grown'
-        ])
-    ];
-
-    const normalized = tags => JSON.stringify([...tags].sort());
-
-    if (normalized(existing) === normalized(target)) return;
-
-    const response = await fetch(
-        nomadApiBase() + '/entries/' +
-        encodeURIComponent(filled.entryId) + '/edit',
-        {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
-                changes: [{
-                    path: 'data/tags',
-                    action: 'upsert',
-                    new_value: target
-                }]
-            })
-        }
-    );
-
-    if (!response.ok) {
-        throw new Error(
-            'Filled Holder tag update failed: HTTP ' + response.status
+    return holderLifecycleClient()
+        .markFilledHolderGrownInNomad(
+            filled,
+            writer,
+            experimentState.holder
         );
-    }
-
-    for (let attempt = 0; attempt < 10; attempt++) {
-        const after = await writer.getArchive(filled.entryId);
-        const tags = Array.isArray(after.data.tags)
-            ? after.data.tags : [];
-
-        if (normalized(tags) === normalized(target) &&
-            after.data.lab_id === before.data.lab_id &&
-            after.data.name === before.data.name) {
-            return;
-        }
-
-        await new Promise(resolve => setTimeout(resolve, 500));
-    }
-
-    throw new Error(
-        'Filled Holder tags not verified. Inspect NOMAD before retrying.'
-    );
 }
 
 
@@ -5308,174 +5512,16 @@ async function confirmedFilledHolderForExperiment(uploadId) {
     return filled;
 }
 
-async function saveExperimentToNomad() {
-    const button = document.getElementById('saveExperimentButton');
-    const status = document.getElementById('experimentSaveStatus');
-
-    function setExperimentSaveStatus(kind, message) {
-        if (!status) return;
-
-        const themes = {
-            pending: {
-                background: '#f3f4f6',
-                foreground: '#374151',
-                border: '#9ca3af',
-                symbol: '…'
-            },
-            success: {
-                background: '#dcfce7',
-                foreground: '#14532d',
-                border: '#22c55e',
-                symbol: '✓'
-            },
-            error: {
-                background: '#fee2e2',
-                foreground: '#991b1b',
-                border: '#ef4444',
-                symbol: '✕'
-            }
-        };
-
-        const theme = themes[kind];
-        if (!theme) throw new Error('Invalid save status: ' + kind);
-
-        status.textContent = theme.symbol + '  ' + message;
-        status.style.backgroundColor = theme.background;
-        status.style.color = theme.foreground;
-        status.style.border = '2px solid ' + theme.border;
-        status.style.borderRadius = '6px';
-        status.style.padding = '12px 16px';
-        status.style.marginTop = '12px';
-        status.style.fontWeight = '600';
-        status.style.lineHeight = '1.5';
-
-        status.setAttribute('data-save-state', kind);
-        status.setAttribute(
-            'role', kind === 'error' ? 'alert' : 'status'
-        );
-        status.setAttribute(
-            'aria-live', kind === 'error' ? 'assertive' : 'polite'
-        );
-    }
-
-    if (button) button.disabled = true;
-    setExperimentSaveStatus('pending', 'Saving MBE experiment...');
-    try {
-        const uploadId = selectedWritableUpload();
-        const filled =
-            await confirmedFilledHolderForExperiment(uploadId);
-        const processingHistory = await captureProcessingHistory(
-            filled, newMbeWriter()
-        );
-        if (!experimentState.savedExperiment) {
-            const fresh = await PdiSampleLifecycle.load(nomadApiBase());
-            for (const record of processingHistory) {
-                const sample = fresh.byId.get(record.id);
-                if (!sample || !fresh.available(sample))
-                    throw new Error('Sample already superseded or unavailable: ' + record.id);
-                if (record.schema === PdiSampleLifecycle.STACK &&
-                    !fresh.byId.has(PdiSampleLifecycle.refId(sample.data.substrate)))
-                    throw new Error('Thin Film Stack has no accessible underlying substrate: ' + record.id);
-            }
-        }
-        const layers = validateNominalLayers();
-        const draft = window.NomadMbeDrafts.build(
-            experimentState, layers, nomadArchiveReference, xyForFilledHolderPosition
-        );
-        const growthId = experimentState.growthRunId.trim();
-        const snapshot = JSON.stringify(draft.post_normalization_plan);
-        const saved = experimentState.savedExperiment;
-        let experiment;
-        const writer = newMbeWriter();
-        if (saved) {
-            if (saved.uploadId !== uploadId || saved.growthId !== growthId ||
-                saved.snapshot !== snapshot || saved.filledReference !== filled.reference) {
-                throw new Error('Experiment already created with different data. Original archives will not be overwritten.');
-            }
-            experiment = saved;
-        } else {
-            const filename = experimentSafePart(growthId) + '_mbe_exp.archive.json';
-            setExperimentSaveStatus(
-                'pending',
-                'Creating ExperimentMbePDI; original normalizer will create Layer 1...'
-            );
-            // Original ExperimentMbePDI.description is a verified original
-            // quantity. Preserve nominal layer metadata as descriptive text
-            // without inventing typed metainfo fields or modifying normalizers.
-            const experimentData = Object.assign({}, draft.original_sections.mbe);
-            experimentData.description = 'Nominal layer plan (all occupied positions):\n' +
-                layers.map(function(layer) {
-                    return 'Layer ' + layer.number + ': ' + (layer.composition || 'unspecified') +
-                        (layer.thicknessNm === null ? '' : ', ' + layer.thicknessNm + ' nm') +
-                        (layer.dopant ? ', dopant ' + layer.dopant : '') +
-                        (layer.notes ? ', notes: ' + layer.notes : '');
-                }).join('\n');
-            experiment = await writer.createExperiment(
-                uploadId, filename, experimentData, filled.reference
-            );
-            experiment.growthId = growthId;
-            experiment.snapshot = snapshot;
-            experiment.filledReference = filled.reference;
-            experimentState.savedExperiment = experiment;
-        }
-        setExperimentSaveStatus(
-            'pending',
-            'Verifying original Layer 1 and connecting optional layers...'
-        );
-        const result = await writer.addExtraLayers(
-            uploadId, experiment.entryId, draft.post_normalization_plan
-        );
-
-        await preserveProcessingHistory(
-            processingHistory, writer
-        );
-
-        // Experiment saved: mark the historical Filled Holder grown.
-        // Preserve its name, lab_id, references and geometry.
-        await markFilledHolderGrownInNomad(filled, writer);
-
-        // Update the current state of the physical holder separately.
-        await setPhysicalHolderWorkflowStatus('grown');
-        experimentState.experimentSaved = true;
-        document.getElementById('startNewExperimentButton').style.display = '';
-        const count = result.reduce((n, item) => n + item.extraLayers, 0);
-        setExperimentSaveStatus(
-            'success',
-            'Saved and verified experiment. ' + result.length +
-                ' stack(s), ' + count + ' optional layer reference(s).'
-        );
-
-        // Automatically prepare the next experiment only after verified success.
-        try {
-            await startNewExperiment();
-            setExperimentSaveStatus(
-                'success',
-                'Experiment saved and verified. Ready for the next experiment.'
-            );
-        } catch (refreshError) {
-            document.getElementById('startNewExperimentButton').style.display = '';
-            setExperimentSaveStatus(
-                'success',
-                'Experiment saved and verified. Catalog refresh failed: ' +
-                refreshError.message + '. Retry Start new experiment.'
-            );
-        }
-
-    } catch (error) {
-        setExperimentSaveStatus(
-            'error',
-            'Experiment save incomplete: ' + error.message +
-                (experimentState.savedExperiment
-                    ? ' Experiment entry exists; retry to resume, do not create a duplicate.'
-                    : ' No experiment entry was confirmed.')
-        );
-    } finally {
-        if (button) button.disabled = false;
-    }
+async function emptyCurrentHolder(...args) {
+    return window.PdiWriteFeedback.run(
+        'holder-empty',
+        'Updating holder occupancy',
+        ()=>emptyCurrentHolderImpl(...args),
+        document.getElementById('emptyHolderButton')
+    );
 }
 
-
-async function emptyCurrentHolder() {
+async function emptyCurrentHolderImpl() {
     const status = document.getElementById('filledHolderSaveStatus');
     const button = document.getElementById('emptyHolderButton');
     const holder = experimentState.holder;
@@ -5485,60 +5531,172 @@ async function emptyCurrentHolder() {
         return;
     }
 
-    // Do not use window.confirm inside the NOMAD dashboard iframe.
-    // Sandboxed iframes may suppress native modal dialogs.
-    if (button && button.dataset.confirmEmptyId !== holder.entryId) {
-        button.dataset.confirmEmptyId = holder.entryId;
-        button.textContent = 'Confirm Empty Holder';
+    const state = holderWorkflowStatus(holder.archiveData);
+
+    if (!['filled', 'grown'].includes(state)) {
+        if (status) status.textContent = 'No active verified loading.';
+        return;
+    }
+
+    const action = state === 'filled' ? 'cancel' : 'empty';
+    const label = action === 'cancel' ? 'Cancel Loading' : 'Empty Holder';
+
+    const loadingId =
+        holder.filledHolder?.entryId ||
+        holderCatalogState?.currentByPhysical?.get(holder.entryId)?.entry_id;
+
+    if (!loadingId) {
+        if (status) status.textContent =
+            'Current loading could not be identified. Reload NOMAD.';
+        return;
+    }
+
+    // Confirmation belongs to an exact holder/loading combination.
+    const token = holder.entryId + ':' + loadingId + ':' + action;
+
+    if (button && button.dataset.confirmEmptyId !== token) {
+        document.getElementById('cancelEmptyHolderButton')?.remove();
+
+        button.dataset.confirmEmptyId = token;
+        button.textContent = 'Confirm ' + label;
 
         const cancel = document.createElement('button');
         cancel.id = 'cancelEmptyHolderButton';
         cancel.type = 'button';
         cancel.className = 'secondary';
-        cancel.textContent = 'Cancel';
+        cancel.textContent = 'Back';
 
-        cancel.addEventListener('click', function() {
-            delete button.dataset.confirmEmptyId;
-            button.textContent = 'Empty Holder';
-            cancel.remove();
-            if (status) {
-                status.textContent = 'Empty Holder cancelled.';
-            }
+        cancel.addEventListener('click', () => {
+            updateEmptyHolderButton();
+            if (status) status.textContent = 'No changes saved.';
         });
 
         button.insertAdjacentElement('afterend', cancel);
 
         if (status) {
             status.textContent =
-                'Confirm that all samples have been physically removed from ' +
-                holder.id + '. Click Confirm Empty Holder to update NOMAD.';
-            status.scrollIntoView({block: 'center'});
+                'Confirm that all samples were physically removed from ' +
+                holder.id + '. Historical loading references are retained.';
         }
+
         return;
     }
 
-    if (button) {
-        delete button.dataset.confirmEmptyId;
-        button.textContent = 'Empty Holder';
-    }
-    document.getElementById('cancelEmptyHolderButton')?.remove();
-
     if (button) button.disabled = true;
 
+    document.getElementById('cancelEmptyHolderButton')?.remove();
+
     try {
-        if (status) status.textContent =
-            'Updating physical holder status in NOMAD...';
+        const lifecycle = window.NomadMbeLifecycleWrite;
+        const capabilities = await lifecycle.holderLifecycleCapabilities(
+            fetch.bind(window),
+            nomadApiBase()
+        );
 
-        // Must succeed and be verified before local assignments are cleared.
-        await setPhysicalHolderWorkflowStatus('empty');
+        if (!capabilities.empty_event) {
+            throw new Error(
+                'Native Fill/Empty schemas are not installed yet. ' +
+                'No holder or substrate data was changed.'
+            );
+        }
 
-        const physicalPositions =
-            Array.isArray(holder.archiveData.positions)
-                ? holder.archiveData.positions : [];
+        if (status) status.textContent = 'Checking active holder loading...';
+
+        const catalog = await loadHolderCatalogV2();
+
+        const freshHolder = catalog.holders.find(
+            entry => entry.entry_id === holder.entryId
+        );
+
+        const loading = catalog.currentByPhysical.get(holder.entryId);
+
+        if (!freshHolder || !loading || loading.entry_id !== loadingId) {
+            throw new Error(
+                'Holder loading changed. Reload before continuing.'
+            );
+        }
+
+        const writer = newMbeWriter();
+        const api = window.NomadMbeWriter;
+
+        const loadingRef = api.ref(
+            loading.upload_id, loading.entry_id
+        );
+
+        const physicalRef = api.ref(
+            freshHolder.upload_id, freshHolder.entry_id
+        );
+
+        async function findEmptyEvents(reference) {
+            const expected = api.refIdentity(reference);
+
+            const entries = await queryEntriesBySchema(
+                'pdi_nomad_plugin.mbe.processes.EmptySubstrateHolderPDI',
+                500,
+                [
+                    'entry_id',
+                    'upload_id',
+                    'data.m_def',
+                    'data.filled_substrate_holder'
+                ]
+            );
+
+            return entries.filter(entry => {
+                const actual = api.refIdentity(
+                    entry.data?.filled_substrate_holder
+                );
+
+                return actual &&
+                    actual.entryId === expected.entryId &&
+                    actual.uploadId === expected.uploadId;
+            }).map(entry => entry.entry_id);
+        }
+
+        if (status) status.textContent = 'Saving native Empty event...';
+
+        const result = await lifecycle.endHolderLoading({
+            writer,
+            physicalRef,
+            loadingRef,
+            action,
+            findEmptyEvents,
+            timestamp: new Date().toISOString()
+        });
+
+        // Reload authoritative occupancy before releasing local assignments.
+        const refreshed = await loadHolderCatalogV2();
+
+        const confirmed = refreshed.holders.find(
+            entry => entry.entry_id === holder.entryId
+        );
+
+        const latest = refreshed.currentByPhysical.get(holder.entryId);
+
+        if (
+            !confirmed ||
+            holderWorkflowStatus(confirmed.data) !== 'empty' ||
+            !latest ||
+            latest.entry_id !== loadingId
+        ) {
+            throw new Error(
+                'Empty event saved, but holder catalog is not verified. ' +
+                'Reload NOMAD before continuing.'
+            );
+        }
+
+        if (experimentState.holder?.entryId !== holder.entryId) {
+            throw new Error(
+                'Empty event saved. Holder selection changed; reload.'
+            );
+        }
+
+        syncPhysicalHolderStatus(holder, result.physical, 'empty');
+
+        const physicalPositions = holder.archiveData.positions || [];
 
         experimentState.positions = {};
 
-        physicalPositions.forEach(function(position) {
+        physicalPositions.forEach(position => {
             if (position.name) {
                 experimentState.positions[position.name] =
                     makePositionState(position);
@@ -5549,27 +5707,33 @@ async function emptyCurrentHolder() {
         experimentState.currentFilledDirty = true;
         experimentState.savedFilledHolder = null;
 
-        // Only local active occupancy is cleared.
-        // Historical NOMAD archives remain unchanged.
         renderHolder();
         renderTreatmentHistory();
         updateStatePreview();
 
         if (status) {
-            status.textContent =
-                'Physical holder confirmed EMPTY in NOMAD. ' +
-                'Local assignments cleared. Historical archives preserved.';
+            status.textContent = action === 'cancel'
+                ? 'Loading cancelled. Holder empty. Substrates released.'
+                : 'Holder emptied. Growth history preserved.';
+        }
+
+        try {
+            await refreshSubstrateData();
+        } catch (error) {
+            console.error('Holder emptied; catalog refresh pending', error);
+
+            if (status) status.textContent +=
+                ' Sample catalog refresh pending. Reload NOMAD.';
         }
 
     } catch (error) {
         console.error(error);
-        if (status) {
-            status.textContent =
-                'Empty Holder failed: ' + error.message +
-                '. Local assignments were not cleared.';
-        }
+
+        if (status) status.textContent =
+            label + ': ' + error.message;
+
     } finally {
-        if (button) button.disabled = false;
+        updateEmptyHolderButton();
     }
 }
 
@@ -5585,104 +5749,19 @@ function resetHolderSelection(clearSelect) {
     document.getElementById('substratePicker').style.display = 'none';
     const wrap = document.getElementById('holderImageWrap');
     if (wrap) wrap.style.display = 'none';
-    updateCombinedId();
     updateStatePreview();
     renderTreatmentHistory();
 }
 
 
-async function startNewExperiment() {
-    const targetUpload = document.getElementById('targetUpload').value;
-    experimentState.growthRunId = '';
-    experimentState.nominalLayers = [{composition: '', thicknessNm: '', dopant: '', notes: ''}];
-    renderNominalLayers();
-    experimentState.experimentSaved = false;
-    experimentState.savedFilledHolder = null;
-    experimentState.savedExperiment = null;
-    document.getElementById('growthRunId').value = '';
-    document.getElementById('experimentSaveStatus').textContent = 'Configure the next experiment.';
-    document.getElementById('filledHolderSaveStatus').textContent =
-        'No holder loadout saved for this new experiment.';
-    document.getElementById('startNewExperimentButton').style.display = 'none';
-    resetHolderSelection(true);
-    await Promise.all([initialiseHolderSelect(), refreshSubstrateData()]);
-    if (targetUpload) document.getElementById('targetUpload').value = targetUpload;
-}
-
-
-function updateCombinedId() {
-    const element = document.getElementById('combinedId');
-    if (experimentState.growthRunId && experimentState.holder) {
-        element.textContent = experimentState.growthRunId + '@' + experimentState.holder.id;
-    } else {
-        element.textContent = '—';
-    }
-}
-
-
-function downloadLocalMbeDraft() {
-    const status = document.getElementById('experimentSaveStatus');
-    try {
-        const draft = window.NomadMbeDrafts.build(
-            experimentState, validateNominalLayers(), nomadArchiveReference,
-            xyForFilledHolderPosition
-        );
-        const filename = experimentSafePart(experimentState.growthRunId || 'MBE') +
-            '_LOCAL_DRAFT_NOT_NOMAD_ENTRY.json';
-        const blob = new Blob([JSON.stringify(draft, null, 2)],
-            {type: 'application/json'});
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = filename;
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        URL.revokeObjectURL(url);
-        if (status) status.textContent =
-            'Local draft exported. This is NOT a NOMAD archive and nothing was uploaded.';
-    } catch (error) {
-        if (status) status.textContent = 'Draft export failed: ' + error.message;
-    }
-}
-
-
-function configureOriginalSchemaWriteSafety() {
-    // The original PDI EntryData classes have been verified. Keep the explicit
-    // save actions enabled; each verifies the response before advancing.
-    for (const id of ['saveFilledHolderButton', 'saveExperimentButton']) {
-        const button = document.getElementById(id);
-        if (button) button.disabled = false;
-    }
-    const filled = document.getElementById('filledHolderSaveStatus');
-    const experiment = document.getElementById('experimentSaveStatus');
-    if (filled) filled.textContent = 'Choose a writable upload and save this loadout.';
-    if (experiment) experiment.textContent =
-        'Save the filled holder first. Layer 1 comes from the original normalizer; optional layers are linked afterwards.';
-}
-
 async function initialiseWorkflowV2() {
-    configureOriginalSchemaWriteSafety();
-    renderNominalLayers();
+    const filled = document.getElementById('filledHolderSaveStatus');
+    if (filled) filled.textContent =
+        'Choose a writable upload and save this loadout.';
     installTargetUploadPersistence();
 
     await loadUploads();
     restoreTargetUploadSelection();
-
-    /*
-     * Growth Run IDs are never persisted between
-     * completed/reloaded experiment sessions.
-     */
-    experimentState.growthRunId = '';
-
-    const growthInput =
-        document.getElementById(
-            'growthRunId'
-        );
-
-    if (growthInput) {
-        growthInput.value = '';
-    }
 
     initialiseSubstrateFilterEvents();
 
@@ -5692,7 +5771,6 @@ async function initialiseWorkflowV2() {
         initialiseHolderSelect(),
     ]);
 
-    updateCombinedId();
     updateStatePreview();
 }
 
