@@ -1243,7 +1243,16 @@ function confirmFutureProcessDates(dates) {
     );
 }
 
-async function saveProcesses() {
+async function saveProcesses(...args) {
+    return window.PdiWriteFeedback.run(
+        'processing-save',
+        'Saving sample processes to NOMAD',
+        ()=>saveProcessesImpl(...args),
+        document.activeElement
+    );
+}
+
+async function saveProcessesImpl() {
     const button = document.getElementById('saveProcessesButton');
     const status = document.getElementById('processStatus');
     const uploadId = document.getElementById('targetUpload').value;
@@ -2380,7 +2389,16 @@ function sampleCutArchiveData(parent, cut, labId, selectedCount) {
 // Prevent repeated uploads of parents already attempted in this session.
 const processingCutAttemptedParents = new Set();
 
-async function processingCutSave() {
+async function processingCutSave(...args) {
+    return window.PdiWriteFeedback.run(
+        'processing-cut',
+        'Creating child samples in NOMAD',
+        ()=>processingCutSaveImpl(...args),
+        document.getElementById('cutSaveButton')
+    );
+}
+
+async function processingCutSaveImpl() {
     const button = processingCutElement('cutSaveButton');
     const uploadId = processingCutElement('targetUpload').value;
     const selected = substrates.filter(x => x.selected);

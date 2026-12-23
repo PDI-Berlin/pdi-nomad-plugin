@@ -10,6 +10,8 @@
     'use strict';
     const FILLED = 'pdi_nomad_plugin.mbe.instrument.FilledSubstrateHolderPDI';
     const EXP = 'pdi_nomad_plugin.mbe.processes.ExperimentMbePDI';
+    const EMPTY = 'pdi_nomad_plugin.mbe.processes.EmptySubstrateHolderPDI';
+    const PHYSICAL = 'pdi_nomad_plugin.mbe.instrument.SubstrateHolderPDI';
     const FILM = 'pdi_nomad_plugin.mbe.materials.ThinFilmMbe';
     const STACK = 'pdi_nomad_plugin.mbe.materials.ThinFilmStackMbePDI';
     const FILM_REF = 'nomad_material_processing.general.ThinFilmReference';
@@ -123,6 +125,138 @@
             }
             return writeNewArchive(uploadId, filename, filled);
         }
+        async function ensureEmpty(
+            filledReference,
+            physicalReference,
+            timestamp
+        ) {
+            const loading = refIdentity(filledReference);
+            const physical = refIdentity(physicalReference);
+
+            if (!loading || !physical) {
+                throw new Error('Invalid holder references.');
+            }
+
+            const time = Date.parse(timestamp);
+
+            if (!Number.isFinite(time)) {
+                throw new Error('Invalid empty event timestamp.');
+            }
+
+            const sameReference = (value, expected) => {
+                const actual = refIdentity(value);
+                return actual &&
+                    actual.uploadId === expected.uploadId &&
+                    actual.entryId === expected.entryId;
+            };
+
+            const original = await getArchive(loading.entryId);
+
+            if (archiveType(original) !== FILLED) {
+                throw new Error('Expected FilledSubstrateHolderPDI.');
+            }
+
+            if (!sameReference(
+                original.data.substrate_holder,
+                physical
+            )) {
+                throw new Error('Loading belongs to another holder.');
+            }
+
+            const holder = await getArchive(physical.entryId);
+
+            if (archiveType(holder) !== PHYSICAL) {
+                throw new Error('Expected physical SubstrateHolderPDI.');
+            }
+
+            const loadTime = Date.parse(
+                original.data.datetime ||
+                original.metadata?.entry_create_time ||
+                ''
+            );
+
+            if (Number.isFinite(loadTime) && time < loadTime) {
+                throw new Error('Empty event precedes loading.');
+            }
+
+            // Stable identity: one dashboard empty event per loading.
+            // Never use a new timestamp in the filename on retry.
+            const filename =
+                'holder_empty_' +
+                loading.entryId +
+                '.archive.json';
+
+            const entryId = await entryIdForFile(
+                loading.uploadId,
+                filename
+            );
+
+            const verify = archive => {
+                if (archiveType(archive) !== EMPTY ||
+                    !sameReference(
+                        archive.data.filled_substrate_holder,
+                        loading
+                    ) ||
+                    !sameReference(
+                        archive.data.empty_substrate_holder,
+                        physical
+                    )) {
+                    throw new Error(
+                        'Empty event references could not be verified.'
+                    );
+                }
+
+                const eventTime = Date.parse(archive.data.datetime);
+
+                if (!Number.isFinite(eventTime) ||
+                    (Number.isFinite(loadTime) &&
+                     eventTime < loadTime)) {
+                    throw new Error('Invalid stored empty event timestamp.');
+                }
+            };
+
+            const existing = await getArchive(entryId, true);
+
+            if (existing) {
+                verify(existing);
+                return {
+                    uploadId: loading.uploadId,
+                    entryId,
+                    filename,
+                    reference: ref(loading.uploadId, entryId),
+                    reused: true
+                };
+            }
+
+            if (original.metadata?.published === true ||
+                holder.metadata?.published === true) {
+                throw new Error('Published holder entries are read-only.');
+            }
+
+            const data = {
+                m_def: EMPTY,
+                datetime: new Date(time).toISOString(),
+                filled_substrate_holder: {
+                    reference: ref(
+                        loading.uploadId,
+                        loading.entryId
+                    )
+                }
+            };
+
+            // Use the native NOMAD writer. The normalizer owns
+            // holder tags, released samples and physical references.
+            const result = await writeNewArchive(
+                loading.uploadId,
+                filename,
+                data
+            );
+
+            verify(await getArchive(result.entryId));
+
+            return {...result, reused: false};
+        }
+
         async function createExperiment(uploadId, filename, experiment, filledReference) {
             if (experiment.m_def !== EXP || experiment.samples !== undefined) throw new Error('Invalid experiment or prepopulated samples');
             const data = Object.assign({}, experiment, {
@@ -132,6 +266,133 @@
             return writeNewArchive(uploadId, filename, data);
         }
 
+        async function ensureExperiment(
+            uploadId, filename, experiment,
+            filledReference, timestamp
+        ) {
+            if (
+                experiment.m_def !== EXP ||
+                experiment.samples !== undefined ||
+                experiment.start_time !== undefined ||
+                experiment.end_time !== undefined ||
+                experiment.datetime !== undefined
+            ) {
+                throw new Error('Invalid ELN experiment data');
+            }
+
+            if (
+                !/^m[0-9]+$/i.test(experiment.lab_id) ||
+                filename !== experiment.lab_id+'_mbe_exp.archive.json'
+            ) {
+                throw new Error('Experiment filename mismatch');
+            }
+
+            if (!Number.isFinite(Date.parse(timestamp))) {
+                throw new Error('Invalid experiment creation timestamp');
+            }
+
+            const holder = refIdentity({
+                reference:filledReference
+            });
+
+            if (!holder || holder.uploadId !== uploadId) {
+                throw new Error('Filled Holder upload mismatch');
+            }
+
+            const data = Object.assign({},experiment,{
+                datetime:timestamp,
+                substrate_holder:{reference:filledReference}
+            });
+
+            const entryId = await entryIdForFile(uploadId,filename);
+
+            const path = apiBase+'/uploads/'+
+                encodeURIComponent(uploadId)+'/raw/'+
+                encodeURIComponent(filename);
+
+            async function verifyRaw() {
+                const response = await fetcher(path,{
+                    cache:'no-store'
+                });
+
+                if(response.status===404)return false;
+
+                if(!response.ok){
+                    await responseError(
+                        response,'Cannot verify experiment raw archive'
+                    );
+                }
+
+                const raw=await response.json();
+
+                function canonical(value){
+                    if(Array.isArray(value))
+                        return value.map(canonical);
+
+                    if(value && typeof value==='object'){
+                        return Object.fromEntries(
+                            Object.keys(value).sort().map(
+                                key=>[key,canonical(value[key])]
+                            )
+                        );
+                    }
+
+                    return value;
+                }
+
+                if(
+                    JSON.stringify(canonical(raw.data))!==
+                    JSON.stringify(canonical(data))
+                ){
+                    throw new Error(
+                        'Existing experiment raw archive conflicts with frozen ELN plan'
+                    );
+                }
+
+                return true;
+            }
+
+            if(!(await verifyRaw())){
+                try{
+                    await writeNewArchive(
+                        uploadId,filename,data
+                    );
+                }catch(error){
+                    // A request may have succeeded before its
+                    // response was lost. Never overwrite.
+                    if(!(await verifyRaw()))throw error;
+                }
+            }
+
+            if(!(await verifyRaw())){
+                throw new Error('Experiment raw archive missing');
+            }
+
+            const archive=await waitForArchive(entryId,EXP);
+
+            const actual=refIdentity(
+                archive.data.substrate_holder
+            );
+
+            if(
+                archive.data.lab_id!==experiment.lab_id ||
+                !actual ||
+                actual.entryId!==holder.entryId ||
+                actual.uploadId!==holder.uploadId
+            ){
+                throw new Error(
+                    'Processed experiment identity mismatch'
+                );
+            }
+
+            return {
+                uploadId,
+                entryId,
+                filename,
+                reference:ref(uploadId,entryId)
+            };
+        }
+
         async function fillFilm(entryId, expected, model) {
             const before = await waitForArchive(entryId,FILM);
             if (before.data.lab_id !== expected.lab_id) {
@@ -139,7 +400,7 @@
             }
 
             const edits = [];
-            for (const k of ['geometry','components','description']) {
+            for (const k of ['geometry','components','description','dopants']) {
                 if (
                     expected[k] === undefined ||
                     model.includesFields(before.data[k],expected[k])
@@ -195,7 +456,7 @@
             for (let i=0;i<20;i++) {
                 const after = await getArchive(entryId);
                 if (
-                    ['geometry','components','description'].every(
+                    ['geometry','components','description','dopants'].every(
                         k=>expected[k]===undefined ||
                             model.includesFields(after.data[k],expected[k])
                     )
@@ -233,6 +494,7 @@
                 }
 
                 let layerElements = [];
+                let compositionSpecified = false;
 
                 for (let attempt = 0; attempt < 30; attempt++) {
                     const film = await waitForArchive(
@@ -244,11 +506,17 @@
                     ).map(item => item && item.element)
                      .filter(Boolean);
 
-                    if (layerElements.length) break;
+                    compositionSpecified = Boolean(
+                        film.data.components?.length
+                    );
+
+                    if (layerElements.length || !compositionSpecified)
+                        break;
+
                     await wait(500);
                 }
 
-                if (!layerElements.length) {
+                if (compositionSpecified && !layerElements.length) {
                     throw new Error(
                         'Layer composition not normalized: ' +
                         (layer.name || identity.entryId)
@@ -262,11 +530,15 @@
                 }
             }
 
-            const sameElements = (actual, expected) =>
-                Array.isArray(actual) &&
-                actual.length === expected.length &&
-                new Set(actual).size === expected.length &&
-                actual.every(e => expected.includes(e));
+            const sameElements = (actual, expected) => {
+                if (actual == null && expected.length === 0)
+                    return true;
+
+                return Array.isArray(actual) &&
+                    actual.length === expected.length &&
+                    new Set(actual).size === expected.length &&
+                    actual.every(e => expected.includes(e));
+            };
 
             const sourceElements = archive =>
                 (archive.data.elemental_composition || [])
@@ -407,8 +679,22 @@
                 const identity = refIdentity(sample);
                 if (!identity) throw new Error('Experiment sample has an invalid stack reference');
                 const stack = await waitForArchive(identity.entryId, STACK);
-                stacks.set(stack.data.lab_id || stack.data.name, {identity, stack});
+                const stackId=stack.data.lab_id || stack.data.name;
+
+                if(stacks.has(stackId)){
+                    throw new Error(
+                        'Duplicate normalized stack: '+stackId
+                    );
+                }
+
+                stacks.set(stackId,{identity,stack});
             }
+            if(stacks.size!==plans.length){
+                throw new Error(
+                    'Normalized stack count differs from layer plan'
+                );
+            }
+
             const results = [];
             for (const plan of plans) {
                 const found = stacks.get(plan.stack_id);
@@ -452,6 +738,12 @@
                 await ensureGrowthParent(found.identity.entryId, input, substrate);
 
                 const firstRef=refIdentity(mandatory);
+
+                if(firstRef.uploadId!==uploadId){
+                    throw new Error(
+                        'Mandatory layer is in a different upload'
+                    );
+                }
                 const first=model.filmData(
                     {
                         m_def:FILM,
@@ -482,11 +774,87 @@
                 }
                 if (additions.length) await editStack(found.identity.entryId, additions);
                 await syncStackFilmElements(found.identity.entryId);
-                results.push({stack: plan.stack_id, extraLayers: additions.length});
+                const verified=await waitForArchive(
+                    found.identity.entryId,STACK
+                );
+
+                const actualLayers=verified.data.layers||[];
+
+                const expectedLayers=[
+                    {
+                        name:plan.mandatory_layer_1,
+                        uploadId:firstRef.uploadId,
+                        entryId:firstRef.entryId
+                    },
+                    ...additions
+                ];
+
+                // Inherited layers may precede the current growth.
+                // New layers must form the final contiguous block.
+                const firstExpectedIndex =
+                    actualLayers.length - expectedLayers.length;
+
+                if (firstExpectedIndex < 0) {
+                    throw new Error(
+                        'Physical stack has too few layers'
+                    );
+                }
+
+                const layerRefs = [];
+                let previousIndex = firstExpectedIndex - 1;
+
+                for(const expected of expectedLayers){
+                    const matches=actualLayers
+                        .map((row,index)=>({
+                            row,index,
+                            identity:refIdentity(row)
+                        }))
+                        .filter(item=>
+                            item.identity &&
+                            item.identity.uploadId===expected.uploadId &&
+                            item.identity.entryId===expected.entryId
+                        );
+
+                    if(
+                        matches.length!==1 ||
+                        matches[0].index !== previousIndex + 1
+                    ){
+                        throw new Error(
+                            'Layer reference or order mismatch: '+
+                            expected.name
+                        );
+                    }
+
+                    previousIndex=matches[0].index;
+
+                    const film=await waitForArchive(
+                        expected.entryId,FILM
+                    );
+
+                    if(film.data.lab_id!==expected.name){
+                        throw new Error(
+                            'Verified layer identity mismatch'
+                        );
+                    }
+
+                    layerRefs.push(
+                        ref(expected.uploadId,expected.entryId)
+                    );
+                }
+
+                results.push({
+                    stack:plan.stack_id,
+                    extraLayers:additions.length,
+                    stack_id:plan.stack_id,
+                    stack_ref:ref(
+                        uploadId,found.identity.entryId
+                    ),
+                    layer_refs:layerRefs
+                });
             }
             return results;
         }
-        return {getArchive, writeNewArchive, createFilled, createExperiment, addExtraLayers, editStack, ensureGrowthParent};
+        return {getArchive, writeNewArchive, createFilled, ensureEmpty, createExperiment, ensureExperiment, addExtraLayers, editStack, ensureGrowthParent};
     }
     return {createClient, ref, refIdentity};
 });

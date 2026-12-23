@@ -2,6 +2,8 @@ let libraryTypes = {};
 let currentType = 'processing_recipe';
 let currentSubtype = 'annealing';
 let currentItems = [];
+let libraryLoadGeneration = 0;
+let libraryCatalogReady = false;
 let allProcessingCatalogs = {};
 let usageCatalogs = {};
 let editorMode = 'create';
@@ -98,50 +100,107 @@ function currentLabel() {
     return currentDefinition().label;
 }
 
-async function queryEntriesBySchema(schema) {
-    const response = await fetch(
-        nomadApiBase() + '/entries/archive/query',
-        {
-            method: 'POST',
-            headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({
-                owner: 'visible',
-                query: {'section_defs.definition_qualified_name': schema},
-                pagination: {page_size: 1000},
-                required: {
-                    metadata: {
-                        entry_name: '*',
-                        mainfile: '*',
-                        published: '*',
-                        entry_references: '*'
-                    },
-                    data: '*'
-                }
-            })
+async function queryEntriesBySchema(
+    schema, includeData = true
+) {
+    const rows = [];
+    const seen = new Set();
+    const cursors = new Set();
+
+    let cursor = null;
+
+    for (let page = 0; page < 1000; page++) {
+        const pagination = {page_size: 1000};
+
+        if (cursor !== null) {
+            pagination.page_after_value = cursor;
         }
-    );
-    if (!response.ok) throw new Error('NOMAD query failed for ' + schema + ' (' + response.status + ')');
-    const result = await response.json();
-    return (result.data || []).map(function(entry) {
-        const archive = entry.archive || {};
-        const metadata = archive.metadata || {};
-        return {
-            entryId: entry.entry_id,
-            uploadId: entry.upload_id,
-            entryName: metadata.entry_name || entry.entry_id,
-            mainfile: metadata.mainfile || '',
-            published: Boolean(metadata.published),
-            entryReferences: Array.isArray(metadata.entry_references)
-                ? metadata.entry_references
-                : [],
-            data: archive.data || {}
+
+        const required = {
+            metadata: {
+                entry_name: '*',
+                mainfile: '*',
+                published: '*',
+                entry_references: '*'
+            }
         };
-    });
+
+        if (includeData) {
+            required.data = '*';
+        }
+
+        const response = await fetch(
+            nomadApiBase() + '/entries/archive/query',
+            {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                    owner: 'visible',
+                    query: {
+                        'section_defs.definition_qualified_name': schema
+                    },
+                    pagination,
+                    required
+                })
+            }
+        );
+
+        if (!response.ok) {
+            throw new Error(
+                'NOMAD query failed for ' + schema +
+                ' (' + response.status + ')'
+            );
+        }
+
+        const result = await response.json();
+
+        if (!Array.isArray(result.data)) {
+            throw new Error('Invalid NOMAD query response');
+        }
+
+        for (const entry of result.data) {
+            if (!entry.entry_id) {
+                throw new Error('Missing NOMAD entry ID');
+            }
+
+            if (seen.has(entry.entry_id)) continue;
+            seen.add(entry.entry_id);
+
+            const archive = entry.archive || {};
+            const metadata = archive.metadata || {};
+
+            rows.push({
+                entryId: entry.entry_id,
+                uploadId: entry.upload_id,
+                entryName: metadata.entry_name || entry.entry_id,
+                mainfile: metadata.mainfile || '',
+                published: Boolean(metadata.published),
+                entryReferences:
+                    Array.isArray(metadata.entry_references)
+                        ? metadata.entry_references
+                        : [],
+                data: archive.data || {}
+            });
+        }
+
+        const next = result.pagination?.next_page_after_value;
+
+        if (next === undefined || next === null || next === '') {
+            return rows;
+        }
+
+        if (cursors.has(String(next))) {
+            throw new Error('Library pagination stalled');
+        }
+
+        cursors.add(String(next));
+        cursor = next;
+    }
+
+    throw new Error('Library pagination incomplete');
 }
-
-
-
-
 
 
 async function loadLibraryTypes() {
@@ -159,30 +218,19 @@ function definitionUsageSchemas() {
         : [];
 }
 
-async function preloadUsageCatalogs() {
-    const schemaSet = new Set();
-
-    Object.values(libraryTypes || {}).forEach(function(definition) {
-        if (definition && definition.schemas) {
-            Object.values(definition.schemas).forEach(function(subdefinition) {
-                (subdefinition.usage_schemas || []).forEach(function(schema) {
-                    schemaSet.add(schema);
-                });
-            });
-        } else {
-            (definition.usage_schemas || []).forEach(function(schema) {
-                schemaSet.add(schema);
-            });
-        }
-    });
-
+async function loadUsageCatalogs(schemas) {
     const pairs = await Promise.all(
-        Array.from(schemaSet).map(async function(schema) {
-            return [schema, await queryEntriesBySchema(schema)];
+        [...new Set(schemas)].map(async function(schema) {
+            return [
+                schema,
+                await queryEntriesBySchema(schema, false)
+            ];
         })
     );
-    usageCatalogs = Object.fromEntries(pairs);
+
+    return Object.fromEntries(pairs);
 }
+
 
 function referenceHitsForEntry(item) {
     const targetEntryId = item && item.entryId;
@@ -252,20 +300,11 @@ function assertUniqueGeneratedId(id) {
 
     if (collision) {
         throw new Error(
-            'ID ' + id + ' already exists. Change the structured fields before saving.'
+            'ID ' + id + ' already exists. Choose another ID before saving.'
         );
     }
 }
 
-async function preloadProcessingCatalogs() {
-    const defs = (libraryTypes.processing_recipe || {}).schemas || {};
-    const entries = await Promise.all(
-        Object.entries(defs).map(async function([key, def]) {
-            return [key, await queryEntriesBySchema(def.schema)];
-        })
-    );
-    allProcessingCatalogs = Object.fromEntries(entries);
-}
 
 function renderTypeTabs() {
     const box = document.getElementById('typeTabs');
@@ -378,6 +417,7 @@ function createRowLabel() {
 }
 
 function renderLibrary() {
+    if (!libraryCatalogReady) return;
     const list = document.getElementById('libraryList');
     const status = document.getElementById('libraryStatus');
     const items = filteredItems();
@@ -515,35 +555,84 @@ async function assertHolderGeometryNotChanged(item) {
 }
 
 async function loadCurrentType() {
+    const generation = ++libraryLoadGeneration;
+    const type = currentType;
+    const subtype = currentSubtype;
+    const started = Date.now();
+
+    const stillCurrent = () =>
+        generation === libraryLoadGeneration &&
+        type === currentType &&
+        subtype === currentSubtype;
+
     const status = document.getElementById('libraryStatus');
+    const list = document.getElementById('libraryList');
+
+    libraryCatalogReady = false;
+    currentItems = [];
+
     status.style.color = '';
-    status.textContent = 'Loading ' + currentLabel().toLowerCase() + ' from NOMAD...';
-    document.getElementById('libraryList').innerHTML = '';
+    status.textContent =
+        'Loading ' + currentLabel().toLowerCase() +
+        ' from NOMAD...';
+
+    list.innerHTML = '';
+
     try {
-        if (currentType === 'processing_recipe' && allProcessingCatalogs[currentSubtype]) {
-            currentItems = allProcessingCatalogs[currentSubtype];
-        } else {
-            currentItems = await queryEntriesBySchema(currentSchema());
-        }
-        if (currentType === 'holder') {
-            currentItems =
-                canonicalPhysicalHolderItems(
-                    currentItems
-                );
+        const schema = currentSchema();
+        const usageSchemas = definitionUsageSchemas();
+
+        // Only the active library category and its own references.
+        const [items, references] = await Promise.all([
+            queryEntriesBySchema(schema),
+            loadUsageCatalogs(usageSchemas)
+        ]);
+
+        // Never allow an older request to overwrite a newer tab.
+        if (!stillCurrent()) return false;
+
+        usageCatalogs = references;
+
+        if (type === 'processing_recipe') {
+            allProcessingCatalogs[subtype] = items;
         }
 
-        currentItems = [...currentItems].sort(function(a,b) {
-            return itemTitle(a).localeCompare(itemTitle(b));
-        });
+        // Preserve original physical holder deduplication
+        // and reference-based holder scoring.
+        currentItems = type === 'holder'
+            ? canonicalPhysicalHolderItems(items)
+            : items;
+
+        currentItems = [...currentItems].sort(
+            (a, b) => itemTitle(a).localeCompare(itemTitle(b))
+        );
+
+        libraryCatalogReady = true;
+
         renderLibrary();
+
+        status.textContent +=
+            ' · Loaded in ' +
+            ((Date.now() - started) / 1000).toFixed(1) +
+            ' s';
+
         return true;
+
     } catch (error) {
+        if (!stillCurrent()) return false;
+
+        libraryCatalogReady = false;
         currentItems = [];
+        usageCatalogs = {};
+        list.innerHTML = '';
+
         status.style.color = '#a31919';
         status.textContent = 'Error: ' + error.message;
+
         return false;
     }
 }
+
 
 function openModal() {
     const backdrop = document.getElementById('modalBackdrop');
@@ -862,6 +951,7 @@ function etchingReadonlyView(data) {
 }
 
 function openView(item) {
+    if (!libraryCatalogReady) return;
     const data = item.data || {};
 
     document.getElementById('modalTitle').textContent =
@@ -1032,8 +1122,43 @@ function attachSizeToggle(selectId, wrapId) {
 }
 
 function inferHolderSizeMm(data) {
-    const positions = Array.isArray(data.positions) ? data.positions : [];
-    const match = String(data.lab_id || '').match(/^[HM]\d+_(\d+(?:\.\d+)?)$/);
+    const positions = Array.isArray(data.positions)
+        ? data.positions : [];
+
+    const sizes = positions.map(function(position) {
+        const width = geometryNumber(
+            position.slot_geometry?.width
+        );
+
+        const length = geometryNumber(
+            position.slot_geometry?.length
+        );
+
+        if (
+            Number.isFinite(width) && width > 0 &&
+            Number.isFinite(length) && length > 0 &&
+            Math.abs(width - length) < 1e-8
+        ) {
+            return width * 1000;
+        }
+
+        return null;
+    }).filter(value => value !== null);
+
+    if (
+        sizes.length &&
+        sizes.every(value =>
+            Math.abs(value - sizes[0]) < 0.0001
+        )
+    ) {
+        return sizes[0];
+    }
+
+    // Legacy fallback for old conventional holder IDs.
+    const match = String(data.lab_id || '').match(
+        /^[HM]\d+_(\d+(?:\.\d+)?)$/
+    );
+
     return match ? Number(match[1]) : null;
 }
 
@@ -1105,7 +1230,60 @@ function annealingInstrumentCode(value) {
     return codes[String(value || '')] || 'INST';
 }
 
+function canOverrideLibraryId() {
+    return editorMode !== 'edit' &&
+        ['holder', 'insert'].includes(currentType);
+}
+
+function validateLibraryId(value) {
+    const id = String(value || '').trim();
+
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/.test(id)) {
+        throw new Error(
+            'Enter a valid ID using letters, numbers, underscores, dots or hyphens.'
+        );
+    }
+
+    return id;
+}
+
+function insertFamilyCode(value, custom) {
+    if (value !== 'CUSTOM') return value;
+
+    const family = String(custom || '')
+        .trim().toUpperCase() || 'OTHER';
+
+    if (!/^[A-Z][A-Z0-9]*$/.test(family)) {
+        throw new Error(
+            'Family code must start with a letter and contain only letters and numbers.'
+        );
+    }
+
+    return family;
+}
+
 function generatedId() {
+    if (
+        ['holder', 'insert'].includes(currentType) &&
+        editorMode === 'edit' &&
+        editorItem?.data?.lab_id
+    ) {
+        return editorItem.data.lab_id;
+    }
+
+    if (
+        canOverrideLibraryId() &&
+        document.getElementById('overrideIdEnabled')?.checked
+    ) {
+        return validateLibraryId(
+            document.getElementById('overrideIdValue').value
+        );
+    }
+
+    return automaticGeneratedId();
+}
+
+function automaticGeneratedId() {
     if (
         currentType === 'processing_recipe' &&
         currentSubtype === 'cleaning'
@@ -1216,12 +1394,10 @@ function generatedId() {
             return editorItem.data.lab_id;
         }
 
-        let family = document.getElementById('insertFamily').value;
-        if (family === 'CUSTOM') {
-            family = document.getElementById('insertFamilyCustom')
-                .value.trim().toUpperCase();
-            if (!/^[A-Z][A-Z0-9]*$/.test(family)) return 'INVALID_FAMILY';
-        }
+        const family = insertFamilyCode(
+            document.getElementById('insertFamily').value,
+            document.getElementById('insertFamilyCustom').value
+        );
 
         const number = Number(document.getElementById('insertNumber').value);
         if (!Number.isInteger(number) || number < 1 || number > 999) {
@@ -1546,6 +1722,23 @@ function generatedAnnealingRecipeId() {
 
 function updateGeneratedId() {
     const display = document.getElementById('generatedIdValue');
+
+    const manual = canOverrideLibraryId() &&
+        document.getElementById('overrideIdEnabled')?.checked;
+
+    document.getElementById('generatedIdLabel').textContent =
+        manual ? 'Final ID' : 'Generated ID';
+
+    const suggestion = document.getElementById('overrideIdSuggestion');
+
+    if (manual) {
+        try {
+            suggestion.textContent =
+                'Suggested ID: ' + automaticGeneratedId();
+        } catch (error) {
+            suggestion.textContent = '';
+        }
+    }
 
     try {
         const id = generatedId();
@@ -3952,13 +4145,17 @@ function populateEditor(data) {
     if (currentType === 'holder') {
         document.getElementById('holderFields').classList.remove('hidden');
         const parsed = parseHolderId(data.lab_id);
-        document.getElementById('holderMaterial').value = parsed ? parsed.material : 'H';
+        const materialPrefix = String(data.lab_id || '')
+            .match(/^([HM])(?:[_-]|[0-9]|$)/i)?.[1]?.toUpperCase();
+
+        document.getElementById('holderMaterial').value =
+            parsed?.material || materialPrefix || 'H';
         document.getElementById('holderNumber').value = parsed ? parsed.number : 1;
         const thickness = geometryNumber(data.thickness);
         document.getElementById('holderThickness').value =
             Number.isFinite(thickness) && thickness > 0
                 ? String(thickness * 1000) : '1';
-        const size = parsed ? parsed.size : (inferHolderSizeMm(data) || 10);
+        const size = inferHolderSizeMm(data) || 10;
         setSizeSelect('holderSize','holderCustomSizeWrap','holderCustomSize',size);
 
         clearHolderPositions();
@@ -4001,10 +4198,27 @@ function populateEditor(data) {
     if (currentType === 'insert') {
         document.getElementById('insertFields').classList.remove('hidden');
         const parsed = parseInsertId(data.lab_id);
-        const knownFamily = parsed && ['XPS','MBE'].includes(parsed.family) ? parsed.family : null;
-        document.getElementById('insertFamily').value = knownFamily || (parsed ? 'CUSTOM' : 'XPS');
-        document.getElementById('insertFamilyCustomWrap').classList.toggle('hidden', Boolean(knownFamily) || !parsed);
-        document.getElementById('insertFamilyCustom').value = parsed && !knownFamily ? parsed.family : '';
+        const id = String(data.lab_id || '');
+
+        const prefix = id.match(
+            /^(XPS|MBE|PBN)(?=[0-9_-]|$)/i
+        )?.[1]?.toUpperCase();
+
+        const family = parsed?.family || prefix || null;
+
+        const knownFamily = ['XPS','MBE','PBN'].includes(family)
+            ? family : null;
+
+        const custom = !knownFamily && Boolean(id);
+
+        document.getElementById('insertFamily').value =
+            knownFamily || (custom ? 'CUSTOM' : 'XPS');
+
+        document.getElementById('insertFamilyCustomWrap')
+            .classList.toggle('hidden', !custom);
+
+        document.getElementById('insertFamilyCustom').value =
+            custom ? (family || 'OTHER') : '';
         document.getElementById('insertNumber').value = parsed ? parsed.number : 1;
 
         const outer = geometryXY(data.outer_geometry);
@@ -4027,6 +4241,7 @@ function entityNoun() {
 }
 
 async function openEditor(mode, item) {
+    if (!libraryCatalogReady) return;
     if (currentType === 'sample_cut') {
         throw new Error('Use Substrate Processing for Sample Cut.');
     }
@@ -4044,6 +4259,14 @@ async function openEditor(mode, item) {
 
     editorMode = mode;
     editorItem = item || null;
+
+    document.getElementById('overrideIdControls')
+        .classList.toggle('hidden', !canOverrideLibraryId());
+
+    document.getElementById('overrideIdEnabled').checked = false;
+    document.getElementById('overrideIdValue').value = '';
+    document.getElementById('overrideIdField')
+        .classList.add('hidden');
     document.getElementById('viewPanel').classList.add('hidden');
     document.getElementById('editorForm').classList.remove('hidden');
     document.getElementById('editorStatus').textContent = '';
@@ -4071,7 +4294,9 @@ async function openEditor(mode, item) {
     document.getElementById('generatedIdHint').textContent =
         mode === 'edit'
             ? 'Existing ID is preserved while editing.'
-            : 'The ID is generated from the structured fields and cannot be typed freely.';
+            : canOverrideLibraryId()
+                ? 'Use the suggested ID or override it.'
+                : 'The ID is generated from the structured fields.';
 
     document.getElementById('saveEditorButton').disabled = false;
     openModal();
@@ -4714,6 +4939,17 @@ function showLibraryFeedback(level, message) {
 
 
 async function saveEditor(event) {
+    event.preventDefault();
+
+    return window.PdiWriteFeedback.run(
+        'library-save',
+        'Saving library entry to NOMAD',
+        ()=>saveEditorImpl(event),
+        event.submitter||document.activeElement
+    );
+}
+
+async function saveEditorImpl(event) {
     if (currentType === 'sample_cut') {
         event.preventDefault();
         throw new Error('Sample Cut is only available in Substrate Processing.');
@@ -4770,7 +5006,7 @@ async function saveEditor(event) {
             }
 
             for (const schema of definitionUsageSchemas()) {
-                usageCatalogs[schema] = await queryEntriesBySchema(schema);
+                usageCatalogs[schema] = await queryEntriesBySchema(schema, false);
             }
             if (itemUsage(editorItem).locked) {
                 throw new Error(
@@ -4837,10 +5073,6 @@ async function saveEditor(event) {
         uploadAccepted = true;
         status.textContent = 'Saved successfully.';
 
-        if (currentType === 'processing_recipe') {
-            allProcessingCatalogs[currentSubtype] = await queryEntriesBySchema(currentSchema());
-        }
-
         let reloaded = await loadCurrentType();
         let visible = reloaded && (
             editorMode === 'edit' ||
@@ -4850,10 +5082,6 @@ async function saveEditor(event) {
         // Elasticsearch indexing may lag behind successful NOMAD processing.
         for (let attempt = 0; attempt < 3 && reloaded && !visible; attempt++) {
             await new Promise(resolve => setTimeout(resolve, 700));
-            if (currentType === 'processing_recipe') {
-                allProcessingCatalogs[currentSubtype] =
-                    await queryEntriesBySchema(currentSchema());
-            }
             reloaded = await loadCurrentType();
             visible = reloaded && currentItems.some(
                 item => item.data?.lab_id === data.lab_id
@@ -4924,6 +5152,33 @@ function populateStaticControls() {
     attachSizeToggle('insertOuterSize','insertOuterCustomWrap');
     attachSizeToggle('insertInnerSize','insertInnerCustomWrap');
 
+    const override = document.getElementById('overrideIdEnabled');
+    const customId = document.getElementById('overrideIdValue');
+
+    override.addEventListener('change', function() {
+        document.getElementById('overrideIdField')
+            .classList.toggle('hidden', !override.checked);
+
+        if (override.checked && !customId.value.trim()) {
+            try {
+                customId.value = validateLibraryId(
+                    automaticGeneratedId()
+                );
+            } catch (error) {
+                customId.value = '';
+            }
+        }
+
+        updateGeneratedId();
+
+        if (override.checked) {
+            customId.focus();
+            customId.select();
+        }
+    });
+
+    customId.addEventListener('input', updateGeneratedId);
+
     ['holderMaterial','holderNumber','insertNumber','insertFamily'].forEach(function(id) {
         document.getElementById(id).addEventListener('input', function() {
             if (id === 'insertFamily') {
@@ -4931,6 +5186,17 @@ function populateStaticControls() {
                     'hidden',
                     document.getElementById('insertFamily').value !== 'CUSTOM'
                 );
+
+                const custom = document.getElementById(
+                    'insertFamilyCustom'
+                );
+
+                if (
+                    document.getElementById('insertFamily').value === 'CUSTOM' &&
+                    !custom.value.trim()
+                ) {
+                    custom.value = 'OTHER';
+                }
             }
             updateGeneratedId();
         });
@@ -4959,10 +5225,6 @@ async function initialise() {
 
     try {
         await loadLibraryTypes();
-        await Promise.all([
-            preloadProcessingCatalogs(),
-            preloadUsageCatalogs()
-        ]);
         renderTypeTabs();
         renderSubtypeTabs();
         await Promise.all([loadCurrentType(), loadUploads()]);
@@ -4994,10 +5256,6 @@ function refreshLibraryData() {
 
         await loadLibraryTypes();
 
-        await Promise.all([
-            preloadProcessingCatalogs(),
-            preloadUsageCatalogs()
-        ]);
 
         renderTypeTabs();
         renderSubtypeTabs();

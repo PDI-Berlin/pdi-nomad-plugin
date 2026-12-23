@@ -695,3 +695,22 @@ body,
 .nav-item.active[data-app="experiment"]      { background: #9856BB; color: #FFFFFF; }
 .nav-item.active[data-app="sample_database"] { background: #713394; color: #FFFFFF; }
 .nav-item.active[data-app="library"]         { background: #451B66; color: #FFFFFF; }
+
+/* ELN navigation color */
+.nav-item[data-app="eln"] {
+    background: #955bb6;
+    color: #ffffff;
+}
+
+.nav-item[data-app="eln"] .nav-index {
+    color: inherit;
+}
+
+.nav-item[data-app="eln"]:hover {
+    background: #8950a9;
+}
+
+.nav-item[data-app="eln"].active {
+    background: #955bb6;
+    color: #ffffff;
+}

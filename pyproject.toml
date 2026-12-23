@@ -14,6 +14,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Apache Software License",
 ]
 name = "pdi-nomad-plugin"
 dynamic = ["version"]
@@ -32,7 +33,7 @@ maintainers = [
 ]
 license = { file = "LICENSE" }
 dependencies = [
-    'nomad-lab>=1.3.1',
+    'nomad-lab>=1.4.0',
     'nomad-material-processing>=1.0.6',
     'nomad-measurements',
     'epic_scraper',
@@ -46,7 +47,7 @@ epic_scraper = { git = "https://github.com/PDI-Berlin/EPIC_scraper.git", rev = "
 "Bug Tracker" = "https://github.com/PDI-Berlin/pdi-nomad-plugin/issues"
 
 [project.optional-dependencies]
-dev = ["ruff", "pytest", "structlog"]
+dev = ["ruff", "pytest", "structlog", "pytest-asyncio"]
 
 
 
@@ -133,6 +134,8 @@ package-dir = { "" = "src" }
 where = ["src"]
 
 [project.entry-points.'nomad.plugin']
+rheed_schema = "pdi_nomad_plugin_rheed.schema_packages:rheed_schema_entry_point"
+rheed_parser = "pdi_nomad_plugin_rheed.parsers:rheed_parser_entry_point"
 
 general_schema = "pdi_nomad_plugin.general:schema_entry_point"
 characterization_schema = "pdi_nomad_plugin.characterization:schema_entry_point"
@@ -149,6 +152,8 @@ pdi_lab = "pdi_nomad_plugin.mbe.pdi_lab:pdi_lab"
 
 
 [tool.setuptools.package-data]
+"pdi_nomad_plugin_rheed" = ["LICENSE", "UPSTREAM.md"]
+
 "pdi_nomad_plugin.mbe.substrate_intake" = [
     "templates/*.html",
     "static/*",
@@ -173,6 +178,8 @@ pdi_lab = "pdi_nomad_plugin.mbe.pdi_lab:pdi_lab"
 "pdi_nomad_plugin.mbe.pdi_lab" = [
     "templates/*.html",
     "static/*",
+    "static/h5web_lr/*",
+    "static/h5web_lr/assets/*",
 ]
 
 [tool.setuptools_scm]
@@ -182,3 +189,5 @@ pdi_lab = "pdi_nomad_plugin.mbe.pdi_lab:pdi_lab"
 "src/pdi_nomad_plugin/mbe/new_mbe_experiment/ui_options.py" = ["E501"]
 "src/pdi_nomad_plugin/mbe/processing/original_process_preflight.py" = ["E501"]
 "src/pdi_nomad_plugin/mbe/substrate_intake/app.py" = ["E501"]
+"src/pdi_nomad_plugin_rheed/**/*.py" = ["E501", "F403"]
+"tests/rheed/**/*.py" = ["E501", "F403"]

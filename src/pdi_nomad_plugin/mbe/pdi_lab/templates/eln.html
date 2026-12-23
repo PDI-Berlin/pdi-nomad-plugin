@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="de">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>New MBE Experiment</title><link rel="stylesheet" href="static/eln.css"><script src="static/pdi_write_feedback.js"></script>
+</head>
+<body>
+<header><div><h1>New MBE Experiment</h1><p>MBE Electronic Lab Notebook · NOMAD holder catalog · revisioned experiment documentation</p></div><div class="tools"><button id="saveNomad" class="primary">Save to NOMAD</button>
+<details class="eln-file-menu" style="position:relative">
+ <summary style="cursor:pointer;padding:7px 10px">Import / Export</summary>
+ <div style="position:absolute;right:0;top:100%;z-index:100;background:var(--card-bg,#fff);color:#222;border:1px solid #ccc;border-radius:6px;padding:8px;min-width:170px;box-shadow:0 4px 12px #0002;display:grid;gap:6px">
+  <label class="file">Import ELN JSON<input id="open" type="file" accept=".json,application/json"></label>
+  <button id="export" type="button">Export ELN JSON</button>
+ </div>
+</details>
+<button id="mode">Read-only</button></div></header>
+<div id="status" role="status"></div>
+<main class="eln-workspace">
+<section id="binding" class="card"></section><section id="panel" class="eln-sections"></section>
+</main>
+<footer class="finish-footer"><button id="saveNomadBottom" type="button" class="primary" disabled>Save to NOMAD</button><button id="finish" type="button" class="finish-button">Finish Experiment</button><span class="subtle">Draft only – no experiment or physical layers will be created in NOMAD.</span></footer>
+<dialog id="finishDialog" aria-labelledby="finishTitle">
+  <div id="finishContent"></div>
+</dialog>
+<script src="static/sample_lifecycle.js"></script><script src="static/eln_model.js"></script><script src="static/eln_nomad.js"></script><script src="static/mbe_drafts.js"></script><script src="static/eln_finalize.js"></script><script src="static/mbe_nomad_write.js"></script><script src="static/mbe_lifecycle_write.js"></script><script src="static/eln_orchestrator.js"></script><script src="static/eln_native_client.js"></script><script src="static/eln_ui.js"></script>
+</body></html>

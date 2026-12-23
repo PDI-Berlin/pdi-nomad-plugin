@@ -1,3 +1,4 @@
+from importlib import import_module
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -75,9 +76,35 @@ async def mbe_nomad_write_javascript():
     )
 
 
+@app.get('/static/mbe_lifecycle_write.js')
+async def mbe_lifecycle_write_javascript():
+    return FileResponse(
+        STATIC_DIR / 'mbe_lifecycle_write.js',
+        media_type='application/javascript',
+        headers={'Cache-Control': 'no-store'},
+    )
+
+
 @app.get('/static/sample_lifecycle.js')
 async def sample_lifecycle_javascript():
     return FileResponse(
         BASE_DIR.parent / 'pdi_lab' / 'static' / 'sample_lifecycle.js',
         media_type='application/javascript',
     )
+
+
+@app.get('/api/holder-lifecycle/capabilities')
+def holder_lifecycle_capabilities():
+    processes = import_module('pdi_nomad_plugin.mbe.processes')
+    fill = getattr(processes, 'FillSubstrateHolderPDI', None)
+    empty = getattr(processes, 'EmptySubstrateHolderPDI', None)
+
+    available = (
+        fill is not None
+        and empty is not None
+        and 'filled_substrate_holder' in empty.m_def.all_sub_sections
+        and 'empty_substrate_holder' in empty.m_def.all_sub_sections
+        and 'datetime' in empty.m_def.all_quantities
+    )
+
+    return {'empty_event': available}

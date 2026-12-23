@@ -13,6 +13,9 @@ button{cursor:pointer}a{color:#653c8a}
 [hidden]{display:none!important}
 #catalog{position:sticky;top:0;z-index:4;background:#faf8fc;padding:8px 0;border-bottom:1px solid #e7deeb}
 .bar{display:flex;align-items:end;gap:12px;flex-wrap:wrap;margin:8px 0 2px}
+.bar input{width:150px;max-width:100%;padding:9px;
+border:1px solid #d8cce1;border-radius:8px;
+background:white;font:inherit;color:#241931}
 .bar label{display:grid;gap:3px;font-size:12px;color:#776c7f}
 .bar select{width:205px;max-width:100%;color:#241931}
 #status{font-size:12px;margin:6px 0}
@@ -46,19 +49,97 @@ button{cursor:pointer}a{color:#653c8a}
 .layer-stored{font-size:11px;color:#776c7f;margin-top:3px}
 
 @media(max-width:600px){.dossier-layout{grid-template-columns:122px minmax(0,1fr);gap:8px}.dossier-menu{padding:5px}.dossier-menu button{padding:6px;font-size:12px}}
+/* Multi-select catalog filters */
+.filter-group{display:grid;gap:3px;font-size:12px;color:#776c7f}
+.filter-pick-row{display:flex;gap:5px;align-items:center}
+.filter-dropdown{position:relative;min-width:160px;color:#241931}
+.filter-dropdown summary{padding:9px;border:1px solid #d8cce1;
+border-radius:8px;background:white;cursor:pointer;font-size:14px}
+.filter-choices{position:absolute;top:100%;left:0;z-index:20;
+min-width:220px;max-height:300px;overflow:auto;background:white;
+border:1px solid #d8cce1;border-radius:8px;padding:8px;
+box-shadow:0 6px 18px #24193120}
+.filter-choices label{display:flex;gap:8px;align-items:center;
+padding:6px;cursor:pointer;color:#241931;font-size:14px}
+.filter-choices label:hover{background:#f4eef9}
+.filter-choices input[type=checkbox]{width:auto;margin:0}
+.bar select.filter-mode{width:auto}
+#compareHost{
+display:grid;grid-template-rows:20px minmax(0,1fr);
+gap:4px;height:calc(100vh - var(--catalog-height,125px) - 25px)
+}
+.compare-top{overflow-x:scroll;overflow-y:hidden}
+.compare-top-spacer{height:1px}
+.compare-rail{
+display:flex;gap:14px;overflow-x:scroll;overflow-y:hidden;
+min-height:0;
+}
+.compare-column{
+flex:0 0 820px;display:flex;flex-direction:column;
+min-width:0;background:white;border:1px solid #e7deeb;
+border-radius:8px;overflow:hidden;padding:8px;
+}
+.compare-column h2{margin:4px 0 8px}
+.compare-dossier{flex:1;min-height:0;overflow-y:auto}
+.compare-dossier .dossier-menu{
+top:0;max-height:65vh;overflow-y:auto
+}
+.compare-dossier .dossier-layout{
+grid-template-columns:145px minmax(0,1fr);gap:8px
+}
+.compare-column select{margin-bottom:6px}
 </style>
 </head>
 <body>
 <div id="catalog"><h1>Sample Database</h1>
 <div class="bar">
+<div class="filter-group">
+<span>Layer material</span>
+<div class="filter-pick-row">
+<details id="filterMaterial" class="filter-dropdown">
+<summary id="materialSummary">All materials</summary>
+<div id="materialChoices" class="filter-choices"></div>
+</details>
+<select id="materialMode" class="filter-mode" aria-label="Material logic">
+<option value="or">OR</option>
+<option value="and">AND</option>
+</select>
+</div>
+</div>
+<div class="filter-group">
+<span>Grower</span>
+<div class="filter-pick-row">
+<details id="filterGrower" class="filter-dropdown">
+<summary id="growerSummary">All growers</summary>
+<div id="growerChoices" class="filter-choices"></div>
+</details>
+<select id="growerMode" class="filter-mode" aria-label="Grower logic">
+<option value="or">OR</option>
+<option value="and">AND</option>
+</select>
+</div>
+</div>
+<label>Growth date from
+<input id="filterFrom" type="date">
+</label>
+<label>Growth date to
+<input id="filterTo" type="date">
+</label>
+<button id="applyFilters" type="button">Apply filters</button>
+<button id="clearFilters" type="button">Clear filters</button>
+</div>
+<div class="bar">
 <label for="runSelect">Growth Run ID<select id="runSelect"><option value="">Select growth run</option></select></label>
 <label for="sampleSelect">Sample ID<select id="sampleSelect" disabled><option value="">Select sample</option></select></label>
 <button id="refresh" type="button">Refresh NOMAD</button>
+<button id="compareRuns" type="button" disabled>Compare all</button>
 </div>
 <p id="status" role="status">Loading NOMAD samples…</p>
 </div>
 <div id="dossierHost"></div>
+<div id="compareHost" hidden></div>
 <script src="static/sample_lifecycle.js"></script>
+<script src="static/hdf5_channels.js"></script>
 <script src="static/sample_details.js"></script>
 <script>
 'use strict';
@@ -69,10 +150,194 @@ function options(select, placeholder, items, selected) {
     for (const item of items) select.add(new Option(item.label,item.value));
     select.value = items.some(item=>item.value===selected) ? selected : '';
 }
+let compareResize=null;
+
+function closeComparison(){
+    compareResize?.disconnect();
+    compareResize=null;
+    el('compareHost').hidden=true;
+    el('compareHost').replaceChildren();
+    el('dossierHost').hidden=false;
+    updateCompareButton();
+}
+
+function updateCompareButton(){
+    const b=el('compareRuns');
+    const opened=!el('compareHost').hidden;
+    b.disabled=!groups.length||groups.length>=10;
+    b.textContent=opened
+        ?'Close comparison'
+        :'Compare all ('+groups.length+')';
+    b.title='Available for 1–9 matching growth runs';
+}
+
+function compareAllRuns(){
+    if(!el('compareHost').hidden){
+        closeComparison();
+        return;
+    }
+
+    if(!groups.length||groups.length>=10)return;
+
+    const host=el('compareHost');
+    const top=document.createElement('div');
+    top.className='compare-top';
+
+    const spacer=document.createElement('div');
+    spacer.className='compare-top-spacer';
+    top.append(spacer);
+
+    const rail=document.createElement('div');
+    rail.className='compare-rail';
+
+    const current=catalog;
+
+    for(const group of groups){
+        const column=document.createElement('article');
+        column.className='compare-column';
+
+        const heading=document.createElement('h2');
+        heading.textContent=group.run;
+
+        const chooser=document.createElement('select');
+        chooser.setAttribute('aria-label','Sample ID');
+        chooser.disabled=true;
+
+        const dossier=document.createElement('div');
+        dossier.className='compare-dossier';
+        dossier.textContent='Loading samples…';
+
+        column.append(heading,chooser,dossier);
+        rail.append(column);
+
+        let selectionToken=0;
+
+        const alive=()=>column.isConnected&&current===catalog;
+
+        async function openSample(){
+            const id=chooser.value;
+            const token=++selectionToken;
+
+            dossier.dataset.sample='';
+            dossier.textContent='Loading sample…';
+
+            try{
+                const life=await current.sampleLife(id);
+
+                if(!alive()||token!==selectionToken)return;
+
+                PdiSampleDetails.mount({
+                    life,id,
+                    base:window.NOMAD_API_BASE,
+                    host:dossier,
+                    cache:current
+                });
+
+            }catch(error){
+                if(alive()&&token===selectionToken)
+                    dossier.textContent=error.message;
+            }
+        }
+
+        chooser.onchange=openSample;
+
+        void (async()=>{
+            try{
+                const samples=await current.runSamples(
+                    group.run,group.outputIds??null
+                );
+
+                if(!alive())return;
+
+                if(!samples.length){
+                    dossier.textContent='No accessible linked samples.';
+                    return;
+                }
+
+                for(const sample of samples)
+                    chooser.add(new Option(sample.name,sample.id));
+
+                chooser.disabled=false;
+                chooser.value=samples[0].id;
+
+                await openSample();
+
+            }catch(error){
+                if(alive())dossier.textContent=error.message;
+            }
+        })();
+    }
+
+    let scrollFrame=0;
+    let pendingScroll=null;
+    const mirrored=new WeakMap();
+
+    function synchronizeScroll(from,to){
+        const expected=mirrored.get(from);
+        mirrored.delete(from);
+
+        if(expected!==undefined&&
+           Math.abs(from.scrollLeft-expected)<1)return;
+
+        if(Math.abs(from.scrollLeft-to.scrollLeft)<1)return;
+
+        pendingScroll={from,to};
+
+        if(scrollFrame)return;
+
+        scrollFrame=requestAnimationFrame(()=>{
+            scrollFrame=0;
+
+            const {from,to}=pendingScroll;
+            pendingScroll=null;
+
+            if(!host.isConnected||host.hidden)return;
+
+            if(Math.abs(from.scrollLeft-to.scrollLeft)<1)return;
+
+            to.scrollLeft=from.scrollLeft;
+            mirrored.set(to,to.scrollLeft);
+        });
+    }
+
+    top.onscroll=()=>synchronizeScroll(top,rail);
+    rail.onscroll=()=>synchronizeScroll(rail,top);
+
+    host.replaceChildren(top,rail);
+    host.hidden=false;
+    el('dossierHost').hidden=true;
+
+    const resize=()=>{
+        spacer.style.width=rail.scrollWidth+'px';
+    };
+
+    resize();
+
+    if(window.ResizeObserver){
+        compareResize=new ResizeObserver(resize);
+        compareResize.observe(rail);
+    }
+
+    updateCompareButton();
+}
+
+el('compareRuns').addEventListener('click',compareAllRuns);
+
 function clearDossier() {
+    closeComparison();
     el('dossierHost').dataset.sample='';
     el('dossierHost').replaceChildren();
 }
+function preferredRunSample(run,samples,previous=''){
+    if(previous&&samples.some(s=>s.id===previous)){
+        return previous;
+    }
+
+    return samples.find(
+        s=>s.name===run+'_A'
+    )?.id||'';
+}
+
 async function renderSamples(selected='') {
     const run=el('runSelect').value, current=catalog, token=++runRequest;
     ++sampleRequest;clearDossier();
@@ -81,9 +346,24 @@ async function renderSamples(selected='') {
     if(!run){el('status').textContent=groups.length+' growth run(s)';return;}
     el('status').textContent='Loading samples for '+run+'…';
     try {
-        const samples=await current.runSamples(run);
+        const group=groups.find(g=>g.run===run);
+        const samples=await current.runSamples(
+            run,group?.outputIds??null
+        );
         if(current!==catalog||token!==runRequest)return;
-        options(el('sampleSelect'),'Select sample',samples.map(s=>({label:s.name,value:s.id})),selected);
+        const preferred=preferredRunSample(
+            run,samples,selected
+        );
+
+        options(
+            el('sampleSelect'),
+            'Select sample',
+            samples.map(s=>({
+                label:s.name,
+                value:s.id
+            })),
+            preferred
+        );
         el('sampleSelect').disabled=!samples.length;
         el('status').textContent=groups.length+' growth run(s) · '+samples.length+' sample(s) in '+run;
         openSelected();
@@ -105,19 +385,147 @@ async function openSelected() {
         if(current===catalog&&token===sampleRequest)host.textContent='Failed to load sample: '+error.message;
     }
 }
-async function load() {
+const filterIds=[
+    'filterFrom','filterTo','materialMode','growerMode'
+];
+const choices={
+    material:new Set(),
+    grower:new Set()
+};
+
+function updateFilterSummary(kind){
+    const selected=[...choices[kind]];
+    el(kind+'Summary').textContent=selected.length
+        ?selected.length===1
+            ?selected[0]
+            :selected.length+' selected'
+        :kind==='material'?'All materials':'All growers';
+}
+
+async function populateFilter(kind){
+    const current=catalog;
+    const host=el(kind+'Choices');
+
+    if(!current)return;
+
+    host.textContent='Loading options…';
+
+    try{
+        const data=await current.filterOptions(kind);
+
+        if(current!==catalog)return;
+
+        const values=[...new Set([
+            ...data[kind+'s'],...choices[kind]
+        ])];
+
+        host.replaceChildren();
+
+        if(!values.length){
+            host.textContent='No options available';
+            return;
+        }
+
+        for(const value of values){
+            const label=document.createElement('label');
+            const check=document.createElement('input');
+            check.type='checkbox';
+            check.checked=choices[kind].has(value);
+
+            check.onchange=()=>{
+                if(check.checked)choices[kind].add(value);
+                else choices[kind].delete(value);
+
+                updateFilterSummary(kind);
+            };
+
+            label.append(check,document.createTextNode(value));
+            host.append(label);
+        }
+
+    }catch(error){
+        if(current===catalog)
+            host.textContent='Options unavailable: '+error.message;
+    }
+}
+
+for(const kind of ['material','grower']){
+    const id=kind==='material'?'filterMaterial':'filterGrower';
+
+    el(id).addEventListener('toggle',()=>{
+        if(el(id).open)void populateFilter(kind);
+    });
+}
+
+function setFilterBusy(busy){
+    for(const id of [...filterIds,'applyFilters','clearFilters'])
+        el(id).disabled=busy;
+
+    for(const id of ['filterMaterial','filterGrower']){
+        el(id).inert=busy;
+        if(busy)el(id).open=false;
+    }
+}
+
+function readFilters(){
+    return {
+        materials:[...choices.material],
+        growers:[...choices.grower],
+        materialMode:el('materialMode').value,
+        growerMode:el('growerMode').value,
+        from:el('filterFrom').value,
+        to:el('filterTo').value
+    };
+}
+let refreshAfterLoad=false;
+
+function requestCatalogRefresh(){
+    if(el('refresh').disabled){
+        refreshAfterLoad=true;
+        return;
+    }
+
+    void load(true);
+}
+
+function finishQueuedCatalogRefresh(){
+    if(!refreshAfterLoad)return;
+
+    refreshAfterLoad=false;
+    requestCatalogRefresh();
+}
+
+function onSampleDatabaseMessage(event){
+    if(
+        event.origin!==window.location.origin||
+        event.source!==window.parent
+    )return;
+
+    if(event.data?.type==='pdi-lab:resume'){
+        requestCatalogRefresh();
+    }
+}
+
+async function load(resetCatalog=true) {
+    const refreshing=resetCatalog&&Boolean(catalog);
     const run=el('runSelect').value, sample=el('sampleSelect').value, token=++generation;
     ++runRequest;++sampleRequest;
     clearDossier();
-    const current=PdiSampleDetails.createCatalog(window.NOMAD_API_BASE);
+    const current=resetCatalog||!catalog
+        ?PdiSampleDetails.createCatalog(window.NOMAD_API_BASE)
+        :catalog;
     catalog=current;
     el('refresh').disabled=true;
+    setFilterBusy(true);
+    el('compareRuns').disabled=true;
     el('runSelect').disabled=true;
     el('sampleSelect').disabled=true;
     options(el('sampleSelect'),'Select sample',[],'');
-    el('status').textContent='Loading growth runs…';
+    el('status').textContent=refreshing
+        ?'Refreshing NOMAD growth runs…'
+        :'Loading growth runs…';
     try {
-        groups=await current.runs();
+        groups=await current.filterRuns(readFilters());
         if(token!==generation)return;
         options(el('runSelect'),'Select growth run',groups.map(g=>({label:g.run,value:g.run})),run);
         el('runSelect').disabled=!groups.length;
@@ -132,16 +540,51 @@ async function load() {
         if(token===generation){
             el('runSelect').disabled=!groups.length;
             el('refresh').disabled=false;
+            setFilterBusy(false);
+            updateCompareButton();
+            finishQueuedCatalogRefresh();
         }
     }
 }
 el('runSelect').addEventListener('change',()=>renderSamples());
 el('sampleSelect').addEventListener('change',openSelected);
-el('refresh').addEventListener('click',load);
+el('refresh').addEventListener(
+    'click',requestCatalogRefresh
+);
+el('applyFilters').addEventListener('click',()=>{
+    const f=readFilters();
+    if(f.from&&f.to&&f.from>f.to){
+        el('status').textContent='Start date must not follow end date.';
+        return;
+    }
+    load(false);
+});
+el('clearFilters').addEventListener('click',()=>{
+    choices.material.clear();
+    choices.grower.clear();
+    updateFilterSummary('material');
+    updateFilterSummary('grower');
+    el('filterFrom').value='';
+    el('filterTo').value='';
+    el('materialMode').value='or';
+    el('growerMode').value='or';
+    load(false);
+});
 if(window.ResizeObserver) new ResizeObserver(()=>{
     document.documentElement.style.setProperty('--catalog-height',el('catalog').offsetHeight+'px');
 }).observe(el('catalog'));
+window.addEventListener(
+    'message',onSampleDatabaseMessage
+);
+
 load();
+
+if(window.parent!==window){
+    window.parent.postMessage(
+        {type:'pdi-lab:ready'},
+        window.location.origin
+    );
+}
 </script>
 </body>
 </html>

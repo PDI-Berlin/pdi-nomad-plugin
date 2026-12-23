@@ -1,5 +1,7 @@
 import json
 import random
+from datetime import timezone as dt_timezone
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -8,6 +10,7 @@ from epic_scraper.epicfileimport.epic_module import (
     filename_2_dataframename as fn2dfn,
 )
 from nomad.datamodel import EntryArchive
+from nomad.datamodel.context import ClientContext
 from nomad.datamodel.data import ArchiveSection, EntryData
 from nomad.datamodel.hdf5 import HDF5Reference
 from nomad.datamodel.metainfo.annotations import (
@@ -35,6 +38,7 @@ from nomad.datamodel.metainfo.workflow import (
 )
 from nomad.metainfo import (
     Datetime,
+    MProxy,
     Quantity,
     Reference,
     SchemaPackage,
@@ -77,9 +81,12 @@ from pdi_nomad_plugin.general.schema import (
     SampleCutPDI,
 )
 from pdi_nomad_plugin.mbe.instrument import (
+    FilledSubstrateHolderPDI,
     FilledSubstrateHolderPDIReference,
     Shutter,
     SourcePDI,
+    SubstrateHolderPDI,
+    SubstrateHolderPDIReference,
 )
 from pdi_nomad_plugin.mbe.materials import (
     SubstrateMbe,
@@ -87,16 +94,23 @@ from pdi_nomad_plugin.mbe.materials import (
     ThinFilmStackMbePDI,
 )
 from pdi_nomad_plugin.utils import (
+    EVENT_EMPTY,
+    EVENT_FILL,
+    EVENT_GROWTH,
+    HOLDER_TAG_GROWN,
     add_impinging_flux_to_hdf5,
     add_units_to_hdf5,
     calculate_impinging_flux,
     create_archive,
     create_hdf5_file,
+    get_hash_ref,
     link_growth_process,
+    mark_loading_cancelled,
     read_fitting,
     read_shutters,
     set_holder_tags,
     set_sample_status,
+    update_holder_state,
     xlsx_to_dict,
 )
 
@@ -1403,6 +1417,537 @@ class GrowthMbePDIReference(ActivityReference):
     )
 
 
+def _is_same_entry(section_a, section_b) -> bool:
+    """
+    True if both sections are the same object or belong to the same NOMAD entry.
+    Resolved references can be different Python objects for the same entry.
+    """
+    if section_a is section_b:
+        return True
+
+    def entry_id(section):
+        metadata = getattr(section.m_root(), 'metadata', None)
+        return getattr(metadata, 'entry_id', None)
+
+    id_a = entry_id(section_a)
+    return id_a is not None and id_a == entry_id(section_b)
+
+
+def _resolve_reference(value):
+    """
+    Returns the section behind a reference value (None stays None).
+    A reference into another entry can come back as an unresolved MProxy;
+    raises if it cannot be resolved (entry or upload missing, no context).
+    """
+    if isinstance(value, MProxy):
+        try:
+            resolved = value.m_proxy_resolve()
+        except Exception as e:
+            raise ValueError(
+                f'could not resolve {value.m_proxy_value} ({type(e).__name__})'
+            ) from e
+        if resolved is None:
+            raise ValueError(f'could not resolve {value.m_proxy_value}')
+        return resolved
+    return value
+
+
+def _reference_value(value):
+    """
+    The value to write into a new archive file for a reference: the stored
+    reference string of an unresolved MProxy, otherwise the section itself.
+    """
+    if isinstance(value, MProxy):
+        return value.m_proxy_value
+    return value
+
+
+def _resolve_filled_holder(value, logger):
+    """
+    Returns the FilledSubstrateHolderPDI behind a reference value, or None.
+    Not linked is normal for old data (info). Broken logs a warning.
+    """
+    try:
+        filled_holder = _resolve_reference(value)
+    except Exception as e:
+        logger.warning(
+            f'Could not resolve the filled substrate holder, '
+            f'empty_substrate_holder unchanged: {e}'
+        )
+        return None
+    if filled_holder is None:
+        logger.info(
+            'No filled substrate holder linked, empty_substrate_holder not set.'
+        )
+    return filled_holder
+
+
+def _empty_holder_of(filled_holder, logger):
+    """
+    Returns the physical (empty) SubstrateHolderPDI that a filled holder points
+    to (issue #127), or None with a warning if the link is missing, broken or
+    points to another filled holder.
+    """
+    holder_label = filled_holder.lab_id or filled_holder.name
+    try:
+        empty_holder = _resolve_reference(filled_holder.substrate_holder)
+    except Exception as e:
+        logger.warning(
+            f'Could not resolve the empty substrate holder of filled '
+            f'substrate holder "{holder_label}", '
+            f'empty_substrate_holder unchanged: {e}'
+        )
+        return None
+    if empty_holder is None:
+        logger.warning(
+            f'Filled substrate holder "{holder_label}" has no link to an '
+            f'empty substrate holder, cannot set empty_substrate_holder.'
+        )
+        return None
+    if not isinstance(empty_holder, SubstrateHolderPDI) or isinstance(
+        empty_holder, FilledSubstrateHolderPDI
+    ):
+        logger.warning(
+            f'Filled substrate holder "{holder_label}" does not point to '
+            f'an empty SubstrateHolderPDI (found '
+            f'{type(empty_holder).__name__}), '
+            f'empty_substrate_holder not set.'
+        )
+        return None
+    return empty_holder
+
+
+def _absolute_reference(section):
+    """
+    '../uploads/<upload_id>/archive/<entry_id>#<path>' for a section of a stored
+    entry. NOMAD only indexes references (entry_references) that are strings
+    or unresolved proxies, not resolved sections, so normalizers store this.
+    A section without entry metadata (in memory) is returned as it is.
+    """
+    metadata = getattr(section.m_root(), 'metadata', None)
+    upload_id = getattr(metadata, 'upload_id', None)
+    entry_id = getattr(metadata, 'entry_id', None)
+    if upload_id and entry_id:
+        return f'../uploads/{upload_id}/archive/{entry_id}#{section.m_path()}'
+    return section
+
+
+def _entry_id_of(value):
+    """The entry id behind a reference value (section, MProxy or string)."""
+    if value is None:
+        return None
+    text = getattr(value, 'm_proxy_value', value)
+    if isinstance(text, str):
+        if '/archive/' not in text:
+            return None
+        entry_id = text.split('/archive/', 1)[1].split('#', 1)[0]
+        return None if entry_id.startswith('mainfile/') else entry_id
+    metadata = getattr(value.m_root(), 'metadata', None)
+    return getattr(metadata, 'entry_id', None)
+
+
+def _empty_holder_reference(empty_holder, reference=None):
+    """A SubstrateHolderPDIReference to `empty_holder` with its name and lab_id."""
+    return SubstrateHolderPDIReference(
+        reference=_absolute_reference(empty_holder) if reference is None else reference,
+        name=empty_holder.name or empty_holder.lab_id,
+        lab_id=empty_holder.lab_id,
+    )
+
+
+def _links_to(current, empty_holder) -> bool:
+    """
+    True if the reference section `current` already points to the same entry
+    as `empty_holder`, with the same name and lab_id, in a form that gets
+    indexed. Compared by entry id, so an unchanged link is not rewritten on
+    reprocessing. A broken or stale current link counts as different.
+    """
+    if (
+        current is None
+        or current.reference is None
+        or current.name != (empty_holder.name or empty_holder.lab_id)
+        or current.lab_id != empty_holder.lab_id
+    ):
+        return False
+    value = current.reference
+    target_id = _entry_id_of(empty_holder)
+    if target_id is not None:
+        # a resolved section is not indexed -> only a stored string counts
+        return isinstance(value, MProxy) and _entry_id_of(value) == target_id
+    try:  # in memory (no entry id): compare the entries
+        current_holder = _resolve_reference(value)
+    except Exception:
+        return False  # broken old link -> replace it
+    return current_holder is not None and _is_same_entry(current_holder, empty_holder)
+
+
+def _is_missing(reference_section) -> bool:
+    return reference_section is None or reference_section.reference is None
+
+
+def _substrates_of(filled_holder, logger, *, resolve: bool):
+    """
+    CompositeSystemReferences to the substrates on the positions of a filled
+    holder. resolve=True resolves them and stores absolute references (for a
+    normalizer, works from any upload and gets indexed); resolve=False keeps
+    the stored reference strings (for a new file in the holder's own upload).
+    A substrate that cannot be resolved is skipped with a warning.
+    """
+    holder_label = filled_holder.lab_id or filled_holder.name
+    samples = []
+    for position in filled_holder.positions:
+        substrate = position.substrate
+        if substrate is None or substrate.reference is None:
+            continue
+        value = substrate.reference
+        lab_id = substrate.lab_id
+        if resolve or lab_id is None:
+            try:
+                resolved = _resolve_reference(value)
+            except Exception as e:
+                logger.warning(
+                    f'Could not resolve the substrate in position '
+                    f'"{position.name}" of filled substrate holder '
+                    f'"{holder_label}", skipped: {e}'
+                )
+                continue
+            lab_id = lab_id or resolved.lab_id
+            if resolve:
+                value = _absolute_reference(resolved)
+        samples.append(
+            CompositeSystemReference(
+                reference=value if resolve else _reference_value(value),
+                name=substrate.name or lab_id,
+                lab_id=lab_id,
+            )
+        )
+    return samples
+
+
+def _link(reference_section):
+    """A workflow Link for a reference section, None if it references nothing."""
+    if _is_missing(reference_section):
+        return None
+    return Link(
+        name=reference_section.name or reference_section.lab_id,
+        section=reference_section.reference,
+    )
+
+
+def _links(*items):
+    """Workflow Links for reference sections (or lists of them), skipping empties."""
+    links = []
+    for item in items:
+        for section in item if isinstance(item, list) else [item]:
+            link = _link(section)
+            if link is not None:
+                links.append(link)
+    return links
+
+
+def _report_holder_event(empty_substrate_holder, event, archive, logger) -> None:
+    """
+    Step 4: the physical holder referenced by `empty_substrate_holder` gets its
+    state tags from its newest event; `event` is (kind, datetime) of this entry.
+    """
+    if _is_missing(empty_substrate_holder):
+        return
+    try:
+        holder = _resolve_reference(empty_substrate_holder.reference)
+    except Exception as e:
+        logger.warning(
+            f'Could not resolve the empty substrate holder, '
+            f'its state tags are not updated: {e}'
+        )
+        return
+    if not isinstance(holder, SubstrateHolderPDI) or isinstance(
+        holder, FilledSubstrateHolderPDI
+    ):
+        return  # only physical holders carry a state
+    update_holder_state(holder, event, archive, logger)
+
+
+SUBSTRATE_HOLDER_ACTIVITY_HIDE = [
+    'instruments',
+    'steps',
+    'method',
+    'end_time',
+    'location',
+]
+
+
+class FillSubstrateHolderPDI(Process, EntryData):
+    """
+    Filling an empty substrate holder with substrates (issue #128).
+    Before: empty holder + substrates. After: filled holder.
+    Created automatically for each FilledSubstrateHolderPDI (one per loading).
+    """
+
+    m_def = Section(
+        label='Fill Substrate Holder',
+        categories=[PDIMBECategory],
+        a_eln=ELNAnnotation(
+            hide=SUBSTRATE_HOLDER_ACTIVITY_HIDE,
+            properties=SectionProperties(
+                order=[
+                    'name',
+                    'lab_id',
+                    'datetime',
+                    'empty_substrate_holder',
+                    'filled_substrate_holder',
+                    'samples',
+                    'description',
+                ]
+            ),
+        ),
+    )
+    empty_substrate_holder = SubSection(
+        section_def=SubstrateHolderPDIReference,
+        description="""
+        The empty (physical) substrate holder that was filled. Filled in
+        automatically from the filled substrate holder if missing.
+        """,
+    )
+    filled_substrate_holder = SubSection(
+        section_def=FilledSubstrateHolderPDIReference,
+        description='The filled substrate holder that this filling produced.',
+    )
+
+    def normalize(self, archive, logger):
+        try:
+            need_empty_holder = _is_missing(self.empty_substrate_holder)
+            if need_empty_holder or not self.samples:
+                filled_holder = _resolve_filled_holder(
+                    getattr(self.filled_substrate_holder, 'reference', None), logger
+                )
+                if filled_holder is not None:
+                    if need_empty_holder:
+                        empty_holder = _empty_holder_of(filled_holder, logger)
+                        if empty_holder is not None:
+                            self.empty_substrate_holder = _empty_holder_reference(
+                                empty_holder
+                            )
+                    if not self.samples:
+                        self.samples = _substrates_of(
+                            filled_holder, logger, resolve=True
+                        )
+        except Exception as e:  # safety net: never stop processing
+            logger.warning(f'Could not complete the Fill entry: {e}')
+
+        super().normalize(archive, logger)
+
+        # Process sets outputs = samples; a filling turns the empty holder and
+        # the substrates into the filled holder.
+        archive.workflow2.inputs = _links(self.empty_substrate_holder, self.samples)
+        archive.workflow2.outputs = _links(self.filled_substrate_holder)
+
+        _report_holder_event(
+            self.empty_substrate_holder, (EVENT_FILL, self.datetime), archive, logger
+        )
+
+
+class EmptySubstrateHolderPDI(Process, EntryData):
+    """
+    Taking the samples out of a substrate holder (issue #128).
+    Before: filled holder. After: empty holder + samples.
+    """
+
+    m_def = Section(
+        label='Empty Substrate Holder',
+        categories=[PDIMBECategory],
+        a_eln=ELNAnnotation(
+            hide=SUBSTRATE_HOLDER_ACTIVITY_HIDE,
+            properties=SectionProperties(
+                order=[
+                    'name',
+                    'lab_id',
+                    'datetime',
+                    'filled_substrate_holder',
+                    'empty_substrate_holder',
+                    'samples',
+                    'description',
+                ]
+            ),
+        ),
+    )
+    filled_substrate_holder = SubSection(
+        section_def=FilledSubstrateHolderPDIReference,
+        description='The filled substrate holder that was emptied.',
+    )
+    empty_substrate_holder = SubSection(
+        section_def=SubstrateHolderPDIReference,
+        description="""
+        The (physical) substrate holder, empty again after this step. Filled in
+        automatically from the filled substrate holder if missing.
+        """,
+    )
+
+    def normalize(self, archive, logger):
+        try:
+            need_empty_holder = _is_missing(self.empty_substrate_holder)
+            if need_empty_holder or not self.samples:
+                filled_holder = _resolve_filled_holder(
+                    getattr(self.filled_substrate_holder, 'reference', None), logger
+                )
+                if filled_holder is not None:
+                    if need_empty_holder:
+                        empty_holder = _empty_holder_of(filled_holder, logger)
+                        if empty_holder is not None:
+                            self.empty_substrate_holder = _empty_holder_reference(
+                                empty_holder
+                            )
+                    if not self.samples:
+                        self._fill_samples(filled_holder, logger)
+        except Exception as e:  # safety net: never stop processing
+            logger.warning(f'Could not complete the Empty entry: {e}')
+
+        super().normalize(archive, logger)
+
+        archive.workflow2.inputs = _links(self.filled_substrate_holder)
+        archive.workflow2.outputs = _links(self.empty_substrate_holder, self.samples)
+
+        # first the loading, then the holder state (see mark_loading_cancelled)
+        self._cancel_loading_if_not_grown(archive, logger)
+        _report_holder_event(
+            self.empty_substrate_holder, (EVENT_EMPTY, self.datetime), archive, logger
+        )
+
+    def _cancel_loading_if_not_grown(self, archive, logger) -> None:
+        """
+        A loading emptied without growth gets 'cancelled' instead of 'fresh'
+        (what Georg's Holder Loading verifies after "Cancel Loading"). A grown
+        loading stays as it is. Broken references are reported above.
+        """
+        try:
+            loading = _resolve_reference(
+                getattr(self.filled_substrate_holder, 'reference', None)
+            )
+        except Exception:
+            return
+        if isinstance(loading, FilledSubstrateHolderPDI):
+            mark_loading_cancelled(loading, archive, logger)
+
+    def _fill_samples(self, filled_holder, logger) -> None:
+        """
+        Not grown: the substrates come out as they went in. Grown: the grown
+        samples have to be added by hand for now (search comes in step 4).
+        """
+        if HOLDER_TAG_GROWN in (filled_holder.tags or []):
+            holder_label = filled_holder.lab_id or filled_holder.name
+            logger.info(
+                f'Filled substrate holder "{holder_label}" was grown on: please '
+                f'add the grown samples taken out of it to `samples`.'
+            )
+            return
+        self.samples = _substrates_of(filled_holder, logger, resolve=True)
+
+
+FILL_ENTRY_SUFFIX = '.fill.archive.yaml'
+
+
+def fill_entry_filename(mainfile: str) -> str:
+    """
+    Mainfile of the Fill entry of a filled holder: next to the holder's own
+    mainfile, named after it (one Fill per loading; several loadings share the
+    lab_id of their holder, so the lab_id is not unique).
+    """
+    for suffix in ('.archive.json', '.archive.yaml', '.archive.yml'):
+        if mainfile.endswith(suffix):
+            return mainfile[: -len(suffix)] + FILL_ENTRY_SUFFIX
+    return mainfile.rsplit('.', 1)[0] + FILL_ENTRY_SUFFIX
+
+
+def _local_time(timestamp):
+    """The timestamp in the module's timezone (Europe/Berlin); naive = UTC."""
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=dt_timezone.utc)
+    return timestamp.astimezone(ZoneInfo(timezone))
+
+
+def fill_entry_name(holder_label, timestamp) -> str:
+    """'Fill <holder lab_id> <YYYY-MM-DD HH:MM>' in Berlin local time."""
+    if timestamp is None:
+        return f'Fill {holder_label}'
+    return f'Fill {holder_label} {_local_time(timestamp):%Y-%m-%d %H:%M}'
+
+
+def fill_entry_lab_id(holder_label, timestamp) -> str:
+    """'<holder lab_id>_fill_<YYYYMMDD-HHMM>' in Berlin local time."""
+    if timestamp is None:
+        return f'{holder_label}_fill'
+    return f'{holder_label}_fill_{_local_time(timestamp):%Y%m%d-%H%M}'
+
+
+def create_fill_entry(filled_holder, archive, logger) -> None:
+    """
+    Writes (or rewrites) the FillSubstrateHolderPDI entry of a filled holder
+    (issue #128), like ExperimentMbePDI creates its thin film stacks. Only
+    writes the Fill file, never the holder, so there is no processing loop.
+    The Fill datetime is the holder's datetime, else its entry create time.
+    A published upload cannot be written: info and skip.
+    """
+    context = archive.m_context
+    metadata = archive.metadata
+    mainfile = getattr(metadata, 'mainfile', None)
+    if context is None or isinstance(context, ClientContext) or not mainfile:
+        return
+    holder_label = filled_holder.lab_id or filled_holder.name
+    if getattr(getattr(context, 'upload', None), 'published', False):
+        logger.info(
+            f'Upload of filled substrate holder "{holder_label}" is published, '
+            f'its Fill entry is not created or updated.'
+        )
+        return
+    try:
+        fill = FillSubstrateHolderPDI(
+            description=(
+                f'Created automatically from filled substrate holder '
+                f'{filled_holder.name or holder_label}. '
+                f'Edit the filled holder, not this entry.'
+            ),
+            # lab_id is always set, so EntityReference.normalize never has to
+            # resolve the holder while the holder itself is being processed
+            filled_substrate_holder=FilledSubstrateHolderPDIReference(
+                reference=get_hash_ref(context.upload_id, mainfile),
+                name=filled_holder.name or holder_label,
+                lab_id=holder_label,
+            ),
+        )
+        timestamp = filled_holder.datetime or getattr(
+            metadata, 'entry_create_time', None
+        )
+        fill.name = fill_entry_name(holder_label, timestamp)
+        fill.lab_id = fill_entry_lab_id(holder_label, timestamp)
+        if timestamp is not None:
+            fill.datetime = timestamp
+        else:
+            logger.warning(
+                f'Filled substrate holder "{holder_label}" has no datetime, '
+                f'the Fill entry gets its own entry create time.'
+            )
+        empty_holder = _empty_holder_of(filled_holder, logger)
+        if empty_holder is not None:
+            fill.empty_substrate_holder = _empty_holder_reference(
+                empty_holder, _reference_value(filled_holder.substrate_holder)
+            )
+        fill.samples = _substrates_of(filled_holder, logger, resolve=False)
+
+        fill_archive = EntryArchive(m_context=context, data=fill)
+        create_archive(
+            fill_archive.m_to_dict(),
+            context,
+            fill_entry_filename(mainfile),
+            'yaml',
+            logger,
+            overwrite=True,
+        )
+    except Exception as e:  # safety net: never stop processing
+        logger.warning(
+            f'Could not create the Fill entry of filled substrate holder '
+            f'"{holder_label}": {e}'
+        )
+
+
 class ExperimentMbePDI(Experiment, EntryData):
     """
     Class autogenerated from yaml schema.
@@ -1425,6 +1970,8 @@ class ExperimentMbePDI(Experiment, EntryData):
                     'hdf5_file',
                     'tags',
                     'description',
+                    'substrate_holder',
+                    'empty_substrate_holder',
                 ]
             ),
             # hide=[
@@ -1508,11 +2055,42 @@ class ExperimentMbePDI(Experiment, EntryData):
     substrate_holder = SubSection(
         section_def=FilledSubstrateHolderPDIReference,
     )
+    empty_substrate_holder = SubSection(
+        section_def=SubstrateHolderPDIReference,
+        description="""
+        The physical (empty) substrate holder used in this growth. Filled in
+        automatically from the filled substrate holder (`substrate_holder`).
+        """,
+    )
     samples = SubSection(
         section_def=CompositeSystemReference,
         repeats=True,
     )
     characterization = SubSection(section_def=CharacterizationMbePDI)
+
+    def _link_empty_substrate_holder(self, logger) -> None:
+        """
+        Sets `empty_substrate_holder` to the physical SubstrateHolderPDI that the
+        linked FilledSubstrateHolderPDI points to (issue #127).
+        Only changes the section if the target is different. No filled holder is
+        normal for old data (info). A missing, wrong or broken link logs a warning
+        and leaves the current value untouched. Never raises.
+        """
+        try:
+            filled_holder = _resolve_filled_holder(
+                self.substrate_holder.reference if self.substrate_holder else None,
+                logger,
+            )
+            if filled_holder is None:
+                return
+            empty_holder = _empty_holder_of(filled_holder, logger)
+            if empty_holder is None:
+                return
+            if _links_to(self.empty_substrate_holder, empty_holder):
+                return
+            self.empty_substrate_holder = _empty_holder_reference(empty_holder)
+        except Exception as e:  # safety net: never stop processing
+            logger.warning(f'Could not set empty_substrate_holder: {e}')
 
     steps = SubSection(
         section_def=ActivityReference,
@@ -1603,6 +2181,8 @@ class ExperimentMbePDI(Experiment, EntryData):
         # make sample holder available on overview page of upload
         if self.substrate_holder is None:
             self.substrate_holder = FilledSubstrateHolderPDIReference()
+        # link the physical (empty) substrate holder (#127)
+        self._link_empty_substrate_holder(logger)
         # setting the sample status
         if self.substrate_holder:
             if self.substrate_holder.reference:
@@ -1728,6 +2308,12 @@ class ExperimentMbePDI(Experiment, EntryData):
                             ),
                         )
                     )
+
+        # physical holder state from its newest event (step 4); after
+        # set_holder_tags, whose Fill rewrite does not see this growth yet
+        _report_holder_event(
+            self.empty_substrate_holder, (EVENT_GROWTH, self.datetime), archive, logger
+        )
 
         # recalculate the growth start time and rewrite the HDF5 file
         if self.recalculate_growth_start_time:

@@ -597,6 +597,8 @@ def set_sample_status(
 # once an ExperimentMbePDI grows on it, it becomes GROWN.
 HOLDER_TAG_FRESH = 'fresh'
 HOLDER_TAG_GROWN = 'grown'
+# a loading emptied without growth (Georg's Holder Loading: "Cancel Loading")
+HOLDER_TAG_CANCELLED = 'cancelled'
 
 
 def set_holder_tags(holder_reference, logger):
@@ -646,6 +648,274 @@ def set_holder_tags(holder_reference, logger):
         else:
             yaml.dump(holder_dict, newfile)
     context.upload.process_updated_raw_file(filename, allow_modify=True)
+
+
+# --- holder state from the newest event (step 4) ---------------------------
+
+HOLDER_STATE_TAGS = ('empty', 'filled', 'grown', 'ungrown')
+EVENT_FILL = 'fill'
+EVENT_GROWTH = 'growth'
+EVENT_EMPTY = 'empty'
+# same timestamp: fill < growth < empty
+_EVENT_ORDER = {EVENT_FILL: 0, EVENT_GROWTH: 1, EVENT_EMPTY: 2}
+_EVENT_STATE = {
+    EVENT_FILL: ['filled'],
+    EVENT_GROWTH: ['filled', 'grown'],
+    EVENT_EMPTY: ['empty'],
+}
+_EVENT_ENTRY_TYPES = {
+    'FillSubstrateHolderPDI': EVENT_FILL,
+    'ExperimentMbePDI': EVENT_GROWTH,
+    'EmptySubstrateHolderPDI': EVENT_EMPTY,
+}
+
+
+def _as_utc(value):
+    """A datetime (or ISO string) as an aware UTC datetime; naive counts as UTC."""
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=ZoneInfo('UTC'))
+    return value.astimezone(ZoneInfo('UTC'))
+
+
+def decide_holder_state(events) -> list[str]:
+    """
+    The state tags of a physical substrate holder from its events, a list of
+    (kind, datetime) with kind fill / growth / empty. The newest event wins;
+    for the same time the order is fill < growth < empty. No events: empty.
+    Events without a datetime are ignored.
+    """
+    dated = [(kind, _as_utc(dt)) for kind, dt in events if dt is not None]
+    if not dated:
+        return list(_EVENT_STATE[EVENT_EMPTY])
+    kind, _ = max(dated, key=lambda event: (event[1], _EVENT_ORDER[event[0]]))
+    return list(_EVENT_STATE[kind])
+
+
+def apply_holder_state(tags, state) -> list[str]:
+    """Replaces only the state tags; all other tags stay, in their order."""
+    others = [tag for tag in tags or [] if tag not in HOLDER_STATE_TAGS]
+    return others + [tag for tag in state if tag not in others]
+
+
+def _search_all(query):
+    """All search hits for `query`, over all uploads (owner=None: no visibility
+    filter; only ids and datetimes are used from it)."""
+    from nomad.app.v1.models import MetadataPagination, MetadataRequired
+    from nomad.search import search
+
+    required = MetadataRequired(
+        include=[
+            'entry_id',
+            'entry_type',
+            'upload_id',
+            'entry_create_time',
+            'search_quantities.path_archive',
+            'search_quantities.datetime_value',
+        ]
+    )
+    hits = []
+    page_after_value = None
+    while True:
+        response = search(
+            owner=None,
+            query=query,
+            pagination=MetadataPagination(
+                page_size=1000, page_after_value=page_after_value
+            ),
+            required=required,
+        )
+        hits.extend(response.data)
+        page_after_value = response.pagination.next_page_after_value
+        if not page_after_value or not response.data:
+            return hits
+
+
+def _hit_datetime(hit):
+    """data.datetime from the search quantities, else the entry create time."""
+    for quantity in hit.get('search_quantities') or []:
+        if quantity.get('path_archive') == 'data.datetime' and quantity.get(
+            'datetime_value'
+        ):
+            return quantity['datetime_value']
+    return hit.get('entry_create_time')
+
+
+def _references(target_entry_ids, source_path, entry_types):
+    return {
+        'entry_references': {
+            'target_entry_id:any': list(target_entry_ids),
+            'source_path': source_path,
+        },
+        'entry_type:any': list(entry_types),
+    }
+
+
+def find_holder_events(holder_entry_id) -> dict:
+    """
+    {entry_id: (kind, datetime)} of all Fill / Empty / growth events of a
+    physical holder. Fill / Empty (and new experiments) reference it through
+    data.empty_substrate_holder; growths also through their filled holder
+    (2 hops), which finds old experiments without empty_substrate_holder.
+    """
+    events = {}
+    for hit in _search_all(
+        _references(
+            [holder_entry_id],
+            'data.empty_substrate_holder.reference',
+            _EVENT_ENTRY_TYPES,
+        )
+    ):
+        kind = _EVENT_ENTRY_TYPES[hit['entry_type']]
+        events[hit['entry_id']] = (kind, _hit_datetime(hit))
+    filled_holders = [
+        hit['entry_id']
+        for hit in _search_all(
+            _references(
+                [holder_entry_id], 'data.substrate_holder', ['FilledSubstrateHolderPDI']
+            )
+        )
+    ]
+    if filled_holders:
+        for hit in _search_all(
+            _references(
+                filled_holders, 'data.substrate_holder.reference', ['ExperimentMbePDI']
+            )
+        ):
+            events[hit['entry_id']] = (EVENT_GROWTH, _hit_datetime(hit))
+    return events
+
+
+def _holder_context(holder_metadata, archive, logger):
+    """
+    The context to write the holder's raw file, or None to skip. The current
+    upload is always processing while we run, so it is written normally; a
+    different upload that is published or processing is skipped.
+    """
+    label = holder_metadata.mainfile
+    if holder_metadata.upload_id == archive.metadata.upload_id:
+        context = archive.m_context
+        if context.upload.published:
+            logger.info(
+                f'Upload of substrate holder "{label}" is published, '
+                f'state tags not updated.'
+            )
+            return None
+        return context
+
+    from nomad.app.v1.routers.uploads import get_upload_with_read_access
+    from nomad.datamodel.context import ServerContext
+    from nomad.datamodel.data import User
+
+    upload = get_upload_with_read_access(
+        holder_metadata.upload_id,
+        User(user_id=holder_metadata.main_author.user_id),
+        include_others=True,
+    )
+    if upload.published:
+        logger.info(
+            f'Upload of substrate holder "{label}" is published, '
+            f'state tags not updated.'
+        )
+        return None
+    if upload.process_running:
+        logger.warning(
+            f'Upload of substrate holder "{label}" is being processed, state tags '
+            f'not updated now (they are recalculated with the next event).'
+        )
+        return None
+    return ServerContext(upload)
+
+
+def update_holder_state(holder, current_event, archive, logger) -> None:
+    """
+    Sets the state tags (empty / filled / grown) of a physical SubstrateHolderPDI
+    from the newest event that references it (step 4). `current_event` is the
+    (kind, datetime) of the entry being processed: it is not in the search index
+    yet (or only with old values), so it replaces whatever the index has for it.
+    Writes the holder's raw file as its main author, only if the tags change.
+    Never raises. Writing the holder does not call this again (no loop).
+    """
+    try:
+        holder_metadata = getattr(holder.m_root(), 'metadata', None)
+        if holder_metadata is None or not holder_metadata.entry_id:
+            return  # not a stored entry (e.g. in memory)
+        events = find_holder_events(holder_metadata.entry_id)
+        events[archive.metadata.entry_id] = current_event
+        state = decide_holder_state(list(events.values()))
+
+        context = _holder_context(holder_metadata, archive, logger)
+        if context is None:
+            return
+        filename = holder_metadata.mainfile
+        is_json = filename.endswith('.json')
+        with context.raw_file(filename, 'r') as file:
+            holder_dict = json.load(file) if is_json else yaml.safe_load(file)
+        tags = list(holder_dict['data'].get('tags') or [])
+        new_tags = apply_holder_state(tags, state)
+        if new_tags == tags:
+            return
+        holder_dict['data']['tags'] = new_tags
+        with context.raw_file(filename, 'w') as newfile:
+            if is_json:
+                json.dump(holder_dict, newfile)
+            else:
+                yaml.dump(holder_dict, newfile)
+        context.upload.process_updated_raw_file(filename, allow_modify=True)
+    except Exception as e:  # safety net: never stop processing
+        logger.warning(f'Could not update the substrate holder state tags: {e}')
+
+
+def cancelled_loading_tags(tags) -> list[str]:
+    """
+    Tags of a loading (FilledSubstrateHolderPDI) that was emptied without a
+    growth: adds HOLDER_TAG_CANCELLED and removes HOLDER_TAG_FRESH; all other
+    tags (also 'filled') stay in their order. A grown loading is unchanged.
+    """
+    tags = list(tags or [])
+    if HOLDER_TAG_GROWN in tags:
+        return tags
+    new_tags = [tag for tag in tags if tag != HOLDER_TAG_FRESH]
+    if HOLDER_TAG_CANCELLED not in new_tags:
+        new_tags.append(HOLDER_TAG_CANCELLED)
+    return new_tags
+
+
+def mark_loading_cancelled(loading, archive, logger) -> None:
+    """
+    After an Empty event: a loading that was not grown is cancelled. Writes the
+    loading's raw file like set_holder_tags, only if its tags change, and changes
+    nothing but the tags (positions stay). Same upload / other upload /
+    published / processing are handled like the physical holder. Never raises.
+    Call it before the Empty's update_holder_state: writing the loading
+    reprocesses its Fill, which does not see the new Empty in the index yet, so
+    the Empty's own holder update has to come last.
+    """
+    try:
+        metadata = getattr(loading.m_root(), 'metadata', None)
+        if metadata is None or not metadata.entry_id:
+            return  # not a stored entry (e.g. in memory)
+        context = _holder_context(metadata, archive, logger)
+        if context is None:
+            return
+        filename = metadata.mainfile
+        is_json = filename.endswith('.json')
+        with context.raw_file(filename, 'r') as file:
+            loading_dict = json.load(file) if is_json else yaml.safe_load(file)
+        tags = list(loading_dict['data'].get('tags') or [])
+        new_tags = cancelled_loading_tags(tags)
+        if new_tags == tags:
+            return
+        loading_dict['data']['tags'] = new_tags
+        with context.raw_file(filename, 'w') as newfile:
+            if is_json:
+                json.dump(loading_dict, newfile)
+            else:
+                yaml.dump(loading_dict, newfile)
+        context.upload.process_updated_raw_file(filename, allow_modify=True)
+    except Exception as e:  # safety net: never stop processing
+        logger.warning(f'Could not mark the substrate holder loading as cancelled: {e}')
 
 
 def epiclog_read_handle_empty(folder_path, dataframe, column_header):

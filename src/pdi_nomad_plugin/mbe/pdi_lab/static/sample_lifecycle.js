@@ -7,6 +7,7 @@
 })(typeof window !== 'undefined' ? window : null, function() {
     'use strict';
     const SUBSTRATE = 'pdi_nomad_plugin.mbe.materials.SubstrateMbe';
+    const BATCH = 'pdi_nomad_plugin.mbe.materials.SubstrateBatchMbe';
     const STACK = 'pdi_nomad_plugin.mbe.materials.ThinFilmStackMbePDI';
     const EXP = 'pdi_nomad_plugin.mbe.processes.ExperimentMbePDI';
     const HOLDER = 'pdi_nomad_plugin.mbe.instrument.FilledSubstrateHolderPDI';
@@ -146,7 +147,133 @@
         return {byId, byHolder, parents, consumed, outputs, growthDescendants, ancestry, historyApplies, rootFields, available, growthRunsFor, sampleCategory,
             isStartingStack: id => ![...ancestry(id)].some(x => outputs.has(x))};
     }
-    async function query(base, schema, fields = '*', exact = true) {
+    // Batch membership is determined from archive references.
+    function auditBatchParents(batches, samples, cuts) {
+        const batchById = new Map(
+            batches.filter(b => b.data?.m_def === BATCH)
+                .map(b => [idOf(b), b])
+        );
+
+        const samplesById = new Map(
+            samples.filter(s => s.data?.m_def === SUBSTRATE)
+                .map(s => [idOf(s), s])
+        );
+
+        const owners = new Map();
+
+        const cutChildren = new Set(cuts.flatMap(c =>
+            (c.data?.children_samples || []).map(refId).filter(Boolean)
+        ));
+
+        const links = b => Array.isArray(b.data.substrates)
+            ? b.data.substrates : [];
+
+        const name = s => String(
+            s.data?.lab_id || s.data?.name || idOf(s)
+        );
+
+        for (const [batchId,b] of batchById) {
+            for (const r of links(b)) {
+                const childId = refId(r);
+                if (!childId) continue;
+
+                if (!owners.has(childId))
+                    owners.set(childId,new Set());
+
+                owners.get(childId).add(batchId);
+            }
+        }
+
+        const reverse = new Map();
+
+        for (const [childId,s] of samplesById) {
+            const parent = refId(s.data.parent_sample);
+
+            if (!batchById.has(parent)) continue;
+
+            if (!reverse.has(parent)) reverse.set(parent,[]);
+            reverse.get(parent).push(childId);
+        }
+
+        return [...batchById].map(([batchId,batch]) => {
+            const rows = [], seen = new Set();
+
+            for (const r of links(batch)) {
+                const childId = refId(r);
+                const sample = samplesById.get(childId);
+                const parent = sample?.data.parent_sample;
+                const parentId = refId(parent);
+
+                let state, reason;
+
+                if (!childId) {
+                    state = 'conflict';
+                    reason = 'Invalid child reference';
+                } else if (seen.has(childId)) {
+                    state = 'conflict';
+                    reason = 'Duplicate child reference';
+                } else if (!sample) {
+                    state = 'unavailable';
+                    reason = 'Child not visible or wrong schema';
+                } else if (owners.get(childId).size !== 1) {
+                    state = 'conflict';
+                    reason = 'Child listed in multiple batches';
+                } else if (cutChildren.has(childId)) {
+                    state = 'conflict';
+                    reason = 'Recorded cut child; preserve physical parent';
+                } else if (parentId === batchId) {
+                    state = 'linked';
+                    reason = 'Correct parent entry ID';
+                } else if (parent == null || parent === '') {
+                    state = 'missing';
+                    reason = 'No parent reference';
+                } else {
+                    state = 'conflict';
+                    reason = 'Different or invalid existing parent';
+                }
+
+                if (childId) seen.add(childId);
+
+                rows.push({
+                    childId,
+                    name: sample ? name(sample) :
+                        (r?.name || childId || 'Unknown'),
+                    state, reason, parentId, sample
+                });
+            }
+
+            for (const childId of reverse.get(batchId) || []) {
+                if (seen.has(childId)) continue;
+
+                const sample = samplesById.get(childId);
+
+                rows.push({
+                    childId,
+                    name:name(sample),
+                    state:'conflict',
+                    reason:'Parent points to batch, but child is not listed',
+                    parentId:batchId,
+                    sample
+                });
+            }
+
+            const expected = batch.data.number_of_substrates;
+
+            return {
+                batch, batchId, name:name(batch), rows, expected,
+                listed:seen.size,
+                complete:Number.isInteger(expected) &&
+                    expected > 0 &&
+                    seen.size === expected &&
+                    rows.length === seen.size &&
+                    rows.every(r =>
+                        r.state === 'linked' || r.state === 'missing')
+            };
+        });
+    }
+
+    async function query(base, schema, fields = '*', exact = true, onProgress) {
+        const checked = new Set();
         const rows = [], seen = new Set(), cursors = new Set();
         let cursor;
         for (let page = 0; page < 1000; page++) {
@@ -163,6 +290,7 @@
             for (const row of result.data || []) {
                 const archive = row.archive || {}, metadata = archive.metadata || {};
                 const id = row.entry_id || metadata.entry_id;
+                if (id) checked.add(id);
                 if (!id || seen.has(id)) continue;
                 if (!archive.data?.m_def) throw new Error('Missing sample provenance archive or schema: ' + id);
                 if (exact && !(Array.isArray(schema) ? schema.includes(archive.data.m_def) : archive.data.m_def === schema)) continue;
@@ -171,6 +299,14 @@
                     entry_name: metadata.entry_name, mainfile: metadata.mainfile, data: archive.data});
             }
             cursor = result.pagination?.next_page_after_value;
+            const total = result.pagination?.total;
+            onProgress?.({
+                loaded: rows.length,
+                checked: checked.size,
+                total: Number.isSafeInteger(total) && total >= 0
+                    ? total : null,
+                done: !cursor
+            });
             if (!cursor) return rows;
             if (cursors.has(cursor)) throw new Error('Sample provenance pagination stalled');
             cursors.add(cursor);
@@ -217,10 +353,12 @@
         'lab_id', 'name', 'datetime', 'parent_sample', 'geometry', 'components',
         'material', 'chemical_formula', 'processed', 'grown', 'tags'
     ]);
-    async function load(base, {profile = 'processing'} = {}) {
+    async function load(base, {
+        profile = 'processing', onSubstrateProgress
+    } = {}) {
         const projection = profile === 'inventory' ? inventoryFields : sampleFields;
         const [subs, stacks, experiments, holders, cuts] = await Promise.all([
-            query(base, SUBSTRATE, projection),
+            query(base, SUBSTRATE, projection, true, onSubstrateProgress),
             query(base, STACK, {...projection, substrate:'*'}),
             query(base, EXP, fields(['lab_id', 'datetime', 'samples', 'substrate_holder'])),
             query(base, HOLDER, fields(['positions', 'lab_id', 'name'])),
@@ -229,5 +367,5 @@
         const samples = [...subs, ...stacks];
         return {samples, cuts, experiments, ...build(samples, experiments, holders, cuts)};
     }
-    return {SUBSTRATE, STACK, EXP, HOLDER, CUT, entryUrl, refId, build, load, query, fields, treatmentFields, indexTreatments, treatmentsForSample};
+    return {SUBSTRATE, BATCH, auditBatchParents, STACK, EXP, HOLDER, CUT, entryUrl, refId, build, load, query, fields, treatmentFields, indexTreatments, treatmentsForSample};
 });
